@@ -118,6 +118,41 @@
     pointer-events: none;
     font-family: 'DM Sans', sans-serif;
   }
+  .sx-ai-card-label {
+    color: #1d4ed8;
+    font-weight: 600;
+  }
+  .sx-kpi-reset-btn {
+    position: absolute;
+    bottom: 8px;
+    right: 8px;
+    z-index: 11;
+    background: #ffffff;
+    color: #1d4ed8;
+    border: 1px solid #bfdbfe;
+    border-radius: 12px;
+    padding: 2px 9px;
+    font-size: 10.5px;
+    font-weight: 600;
+    font-family: 'DM Sans', sans-serif;
+    cursor: pointer;
+    box-shadow: 0 1px 4px rgba(37, 99, 235, 0.15);
+  }
+  .sx-trend-note {
+    position: absolute;
+    left: 20px;
+    bottom: 12px;
+    z-index: 10;
+    font-size: 11px;
+    font-style: italic;
+    color: #64748b;
+    font-family: 'DM Sans', sans-serif;
+    pointer-events: none;
+  }
+  .sx-kpi-reset-btn:hover {
+    background: #eff6ff;
+    border-color: #93c5fd;
+  }
   @keyframes sx-badge-fade {
     0% { opacity: 0; transform: translateY(-4px); }
     15% { opacity: 1; transform: translateY(0); }
@@ -1072,6 +1107,15 @@
   try {
     const saved = sessionStorage.getItem('sx_pipeline_logs');
     if (saved) logHistory = JSON.parse(saved);
+    // A reload loses the link to any request still running, so close those cards
+    // instead of leaving them on "Executing" forever.
+    logHistory.forEach(l => {
+      if (l && (l.status === 'in_progress' || (l.current_step && l.current_step < 5))) {
+        l.status = 'interrupted';
+        l.current_step = 5;
+        l.answer = l.answer || 'Interrupted: the page was reloaded before an answer arrived. Please ask again.';
+      }
+    });
   } catch (e) {}
 
   let activeFilter = 'all';
@@ -1083,8 +1127,17 @@
     const startTime = performance.now();
     const startNum = parseInt(String(start).replace(/,/g, '')) || 0;
     const endNum = parseInt(String(end).replace(/,/g, '')) || 0;
+    // A newer animation or a Reset cancels this one.
+    const token = (element._sxAnimToken || 0) + 1;
+    element._sxAnimToken = token;
+    // Values like a ratio ("1 : 2.94") are shown as-is; only plain numbers count up.
+    if (!/^[\d,]+$/.test(String(end).trim())) {
+      element.textContent = String(end);
+      return;
+    }
 
     function update(currentTime) {
+      if (element._sxAnimToken !== token) return;
       const elapsed = currentTime - startTime;
       const progress = Math.min(elapsed / duration, 1);
       const easeProgress = 1 - Math.pow(1 - progress, 3);
@@ -1120,7 +1173,11 @@
       const headerEl = card.querySelector(
         '[data-test="slice-header"], [data-test="editable-title"], .slice_header, [class*="SliceHeader"], [class*="HeaderTitle"], .header-title, [class*="title"], h1, h2, h3, h4, span[role="button"]'
       );
-      const title = (headerEl ? headerEl.textContent : card.textContent).trim().toLowerCase();
+      let rawTitle = headerEl ? headerEl.textContent : card.textContent;
+      // Ignore the AI label we inject next to the real title.
+      const injected = headerEl ? headerEl.querySelector('.sx-ai-card-label') : null;
+      if (injected) rawTitle = rawTitle.replace(injected.textContent, '');
+      const title = rawTitle.trim().toLowerCase();
       parsedCards.push({
         card: card,
         title: title,
@@ -1213,6 +1270,108 @@
     return null;
   }
 
+  // ── Dynamic KPI Card Labels ──
+  // Superset's title element is owned by React, so it is hidden (not rewritten) and an
+  // AI label is shown beside it. restoreKpiCard() puts the original title and number back.
+  const sxModifiedCards = new Set();
+  let sxPendingLabel = '';
+
+  function buildAiCardLabel(metricData) {
+    if (!metricData) return '';
+    const tag = String(metricData.filter_tag || '').trim();
+    const title = String(metricData.title || '').trim();
+    if (!tag) return title;
+    if (!title || tag.toLowerCase() === title.toLowerCase()) return tag;
+    // A one-word tag ("Female", "SC") needs its chart name for context.
+    return tag.split(/\s+/).length >= 2 ? tag : `${tag} · ${title}`;
+  }
+
+  function normLabel(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').replace(/s\b/g, '').trim();
+  }
+
+  // The innermost element that holds the card's title text.
+  function findCardTitleElement(cardItem) {
+    const headerEl = cardItem.headerEl;
+    if (!headerEl) return null;
+    const want = normLabel(cardItem.title);
+    let best = headerEl;
+    headerEl.querySelectorAll('*').forEach(el => {
+      if (el.closest('.sx-ai-card-label')) return;
+      if (normLabel(el.textContent) === want && best.contains(el)) best = el;
+    });
+    return best;
+  }
+
+  function setKpiCardLabel(cardItem, label) {
+    const card = cardItem.card;
+    if (!label || !card) return;
+    const titleEl = card._sxTitleEl || findCardTitleElement(cardItem);
+    if (!titleEl) return;
+    if (normLabel(label) === normLabel(titleEl.textContent)) return; // already says the same thing
+    card._sxTitleEl = titleEl;
+    let aiLabel = card._sxAiLabel;
+    if (!aiLabel || !aiLabel.isConnected) {
+      aiLabel = document.createElement('span');
+      aiLabel.className = 'sx-ai-card-label';
+      aiLabel.title = 'Label set by the AI assistant. Use Reset to restore the original chart.';
+      titleEl.insertAdjacentElement('afterend', aiLabel);
+      card._sxAiLabel = aiLabel;
+    }
+    aiLabel.textContent = label;
+    titleEl.style.display = 'none';
+    // The card now shows a different metric, so its trend line no longer applies.
+    hideCardTrendline(card);
+  }
+
+  // The trend line is the largest chart graphic (canvas/svg) in the card that is not the
+  // big number itself; small svgs are menu icons and are skipped.
+  function findCardTrendline(card) {
+    const bigNumEl = findBigNumberElement(card);
+    let best = null, bestArea = 0;
+    card.querySelectorAll('canvas, svg').forEach(el => {
+      if (el.closest('.sx-kpi-reset-btn, .sx-kpi-sync-badge')) return;
+      if (bigNumEl && (el.contains(bigNumEl) || bigNumEl.contains(el))) return;
+      const r = el.getBoundingClientRect();
+      if (r.width < 80 || r.height < 24) return;
+      if (r.width * r.height > bestArea) { bestArea = r.width * r.height; best = el; }
+    });
+    return best;
+  }
+
+  function hideCardTrendline(card) {
+    if (card._sxTrendEl) return;
+    const trend = findCardTrendline(card);
+    if (!trend) return;
+    card._sxTrendEl = trend;
+    trend.style.visibility = 'hidden'; // keeps the card layout unchanged
+    const note = document.createElement('div');
+    note.className = 'sx-trend-note';
+    note.textContent = 'Trend not available for this AI result';
+    card.appendChild(note);
+  }
+
+  function restoreKpiCard(card) {
+    if (!card) return;
+    if (card._sxAiLabel) { card._sxAiLabel.remove(); card._sxAiLabel = null; }
+    if (card._sxTitleEl) { card._sxTitleEl.style.display = ''; card._sxTitleEl = null; }
+    if (card._sxTrendEl) { card._sxTrendEl.style.visibility = ''; card._sxTrendEl = null; }
+    const bigNumEl = card.querySelector('[data-sx-original-value]');
+    if (bigNumEl) {
+      bigNumEl._sxAnimToken = (bigNumEl._sxAnimToken || 0) + 1; // stop any running count-up
+      bigNumEl.textContent = bigNumEl.dataset.sxOriginalValue;
+      delete bigNumEl.dataset.sxOriginalValue;
+      delete bigNumEl.dataset.sxCurrentValue;
+    }
+    card.querySelectorAll('.sx-kpi-sync-badge, .sx-kpi-reset-btn, .sx-trend-note').forEach(el => el.remove());
+    card.classList.remove('sx-kpi-updated');
+    sxModifiedCards.delete(card);
+  }
+
+  function restoreAllKpiCards() {
+    Array.from(sxModifiedCards).forEach(restoreKpiCard);
+  }
+
   // ── Update Single KPI Card with Visual Sync ──
   function updateKpiCard(cardItem, newValue, matchLabel, filterTag) {
     const card = cardItem.card;
@@ -1227,6 +1386,24 @@
 
     animateValue(bigNumEl, prevVal, newValue);
     highlightCardElement(card, newValue, matchLabel, filterTag);
+    setKpiCardLabel(cardItem, sxPendingLabel || matchLabel);
+    sxModifiedCards.add(card);
+
+    // Persistent Reset button (the sync badge fades out and is not clickable).
+    if (!card.querySelector('.sx-kpi-reset-btn')) {
+      const resetBtn = document.createElement('button');
+      resetBtn.type = 'button';
+      resetBtn.className = 'sx-kpi-reset-btn';
+      resetBtn.title = 'Restore the original chart value and title';
+      resetBtn.innerHTML = '&#8634; Reset';
+      resetBtn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        restoreKpiCard(card);
+      });
+      card.style.position = card.style.position || 'relative';
+      card.appendChild(resetBtn);
+    }
     return true;
   }
 
@@ -1409,6 +1586,11 @@
   // ── MASTER DASHBOARD SYNC: KPI CARDS, PIE CHARTS, BAR CHARTS, TIMELINES ──
   function syncDashboardWithAIOutput(metricData, stats) {
     if (!metricData && !stats) return;
+
+    // Each new answer starts from the original dashboard, so the previous answer's
+    // numbers and labels never linger (no browser refresh needed).
+    restoreAllKpiCards();
+    sxPendingLabel = buildAiCardLabel(metricData);
 
     const valStr = metricData ? String(metricData.value || '') : '';
     const numVal = metricData ? metricData.numeric_value : null;
@@ -1874,6 +2056,9 @@
     } else if (msg.type === 'step') {
       updateStepperFromWS(msg);
       updateLiveLogStep(msg);
+    } else if (msg.type === 'error') {
+      // Server-side error: show it and close the pending card.
+      failActiveQuery(msg.message || 'Sorry, something went wrong while answering. Please try again.');
     } else if (msg.type === 'chat_response') {
       if (activeStepperObj) {
         activeStepperObj.remove();
@@ -1970,11 +2155,15 @@
     if (options.extracted_metric && options.extracted_metric.value && options.extracted_metric.value !== 'Verified') {
       const statPill = document.createElement('div');
       statPill.className = 'sx-chat-stat-pill';
+      const em = options.extracted_metric;
+      const isComparison = Array.isArray(em.comparison) && em.comparison.length >= 2;
+      const pillLabel = String(em.value).includes(':') ? 'Verified Ratio:' : (isComparison ? 'Verified Total:' : 'Verified Count:');
+      const pillTitle = isComparison ? (em.filter_tag || em.title) : (em.title || 'Department Metric');
       statPill.innerHTML = `
         <div>
-          <span style="color: #64748b; font-size: 11px; font-weight: 600;">Verified Count:</span>
-          <span class="sx-chat-stat-val">${options.extracted_metric.value}</span>
-          <span style="color: #64748b; font-size: 10.5px;">• ${options.extracted_metric.title || 'Department Metric'}</span>
+          <span style="color: #64748b; font-size: 11px; font-weight: 600;">${pillLabel}</span>
+          <span class="sx-chat-stat-val">${em.value}</span>
+          <span style="color: #64748b; font-size: 10.5px;">• ${pillTitle}</span>
         </div>
         <span style="font-size: 10.5px; color: #166534; font-weight: 600; display: inline-flex; align-items: center; gap: 4px;">
           <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg> Synced
@@ -2049,10 +2238,38 @@
   }
 
   let activeInProgressLogId = null;
+  let activeQueryTimer = null;
+  const QUERY_TIMEOUT_MS = 120000; // give up waiting after 2 minutes
+
+  // Ends the current question with a message instead of leaving it stuck.
+  function failActiveQuery(message) {
+    if (activeQueryTimer) { clearTimeout(activeQueryTimer); activeQueryTimer = null; }
+    if (activeStepperObj) { activeStepperObj.remove(); activeStepperObj = null; }
+    addMessage(message, 'bot');
+    const logItem = activeInProgressLogId ? logHistory.find(l => l.id === activeInProgressLogId) : null;
+    if (logItem) {
+      logItem.status = 'interrupted';
+      logItem.current_step = 5;
+      logItem.answer = message;
+      logItem.latency = { total_ms: Date.now() - (logItem.raw_time || Date.now()), guardrail_ms: 0 };
+    }
+    activeInProgressLogId = null;
+    saveLogsToStorage();
+    renderLogsList();
+    const sendBtn = document.getElementById('sx-ai-send');
+    if (sendBtn) sendBtn.disabled = false;
+  }
 
   function initLiveLogEntry(question) {
     const logId = 'log_' + Date.now();
     activeInProgressLogId = logId;
+    if (activeQueryTimer) clearTimeout(activeQueryTimer);
+    activeQueryTimer = setTimeout(() => {
+      activeQueryTimer = null;
+      if (activeInProgressLogId === logId) {
+        failActiveQuery("Sorry, I couldn't get an answer to that in time. Please try rephrasing your question about school or employee data.");
+      }
+    }, QUERY_TIMEOUT_MS);
 
     const newLog = {
       id: logId,
@@ -2111,6 +2328,7 @@
   }
 
   function finalizeLiveLogEntry(resMsg) {
+    if (activeQueryTimer) { clearTimeout(activeQueryTimer); activeQueryTimer = null; }
     let logItem = null;
     if (activeInProgressLogId) {
       logItem = logHistory.find(l => l.id === activeInProgressLogId);
@@ -2127,7 +2345,7 @@
     }
 
     const isSafe = !resMsg.guardrail_blocked;
-    logItem.status = isSafe ? 'safe' : 'blocked';
+    logItem.status = !isSafe ? 'blocked' : (resMsg.out_of_scope ? 'out_of_scope' : 'safe');
     logItem.is_safe = isSafe;
     logItem.current_step = 5;
 
@@ -2220,6 +2438,10 @@
       let statusHtml = '';
       if (isProgress) {
         statusHtml = '<span class="sx-log-status-badge running"><span class="sx-status-dot"></span> Executing</span>';
+      } else if (item.status === 'out_of_scope') {
+        statusHtml = '<span class="sx-log-status-badge blocked"><span class="sx-status-dot"></span> Out of scope</span>';
+      } else if (item.status === 'interrupted') {
+        statusHtml = '<span class="sx-log-status-badge blocked"><span class="sx-status-dot"></span> No answer</span>';
       } else if (isSafe) {
         statusHtml = '<span class="sx-log-status-badge success"><span class="sx-status-dot"></span> Validated</span>';
       } else {
@@ -2547,9 +2769,8 @@
 
         finalizeLiveLogEntry(data);
       } catch (err) {
-        if (activeStepperObj) activeStepperObj.remove();
         console.error('[SamarthX AI Assistant Error]:', err);
-        addMessage('Could not connect to the query service. Please ensure the Superset server and WebSocket service are running.', 'bot');
+        failActiveQuery('Could not connect to the query service. Please ensure the Superset server and WebSocket service are running.');
       } finally {
         sendBtn.disabled = false;
         inputEl.focus();
