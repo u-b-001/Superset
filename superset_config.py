@@ -1,4 +1,5 @@
 import os
+from typing import Any
 
 SUPERSET_ENV = os.environ.get("SUPERSET_ENV", "development").lower()
 IS_PRODUCTION = SUPERSET_ENV in {"prod", "production"}
@@ -366,7 +367,7 @@ def FLASK_APP_MUTATOR(app):
             )
 
         start_time = time.time()
-        guard_info = {
+        guard_info: dict[str, Any] = {
             "status": "SAFE",
             "allowed": True,
             "model": "gemma2:2b (Ollama)",
@@ -467,11 +468,15 @@ def FLASK_APP_MUTATOR(app):
             
             # Parse and enrich response
             resp_content = resp.content.decode('utf-8', errors='ignore')
-            resp_json = {}
+            resp_json: dict[str, Any] = {}
             try:
-                resp_json = json.loads(resp_content)
+                parsed_json = json.loads(resp_content)
+                if isinstance(parsed_json, dict):
+                    resp_json.update(parsed_json)
+                else:
+                    resp_json["answer"] = resp_content
             except Exception:
-                resp_json = {"answer": resp_content}
+                resp_json["answer"] = resp_content
 
             resp_json["guardrail"] = guard_info
             resp_json["total_latency_ms"] = total_latency
