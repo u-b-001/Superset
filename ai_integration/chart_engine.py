@@ -259,6 +259,15 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
     is_female = bool(re.search(r'\b(female|women|woman)\b', q_lower))
     is_male = bool(re.search(r'\b(male|men)\b', q_lower)) and not is_female
     is_transgender = bool(re.search(r'\b(transgender|trans)\b', q_lower))
+    # "male-female ratio", "men vs women", "gender split" -> compare genders instead of
+    # answering with one gender's count.
+    _fem_m = re.search(r'\b(female|females|women|woman)\b', q_lower)
+    _male_m = re.search(r'\b(male|males|men|man)\b', q_lower)
+    is_gender_compare = bool(_fem_m and _male_m) or (
+        bool(re.search(r'\b(ratio|proportion|split|breakdown|vs|versus|compare|comparison)\b', q_lower))
+        and bool(_fem_m or _male_m or re.search(r'\b(gender|sex)\b', q_lower))
+    ) or bool(re.search(r'\b(gender|sex)\s+(ratio|split|breakdown|distribution)\b', q_lower))
+    female_first = bool(_fem_m and (not _male_m or _fem_m.start() < _male_m.start()))
 
     # Social Category Detection
     is_sc = bool(re.search(r'\b(sc|scheduled\s+caste)\b', q_lower))
@@ -586,7 +595,7 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
     # ═══════════════════════════════════════════════════════════════════════════
     # ROUTE 5: GENDER DISTRIBUTION (Slice 6 / 24)
     # ═══════════════════════════════════════════════════════════════════════════
-    if staff_ok and (is_female or is_male or is_transgender) and not is_non_teaching and not has_exp:
+    if staff_ok and (is_female or is_male or is_transgender or is_gender_compare) and not is_non_teaching and not has_exp:
         sql = """
             SELECT TRIM(UPPER(e.gender)), COUNT(*)
             FROM goa.employees e
@@ -602,6 +611,46 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
         title = "Gender Distribution"
         category = "Gender Distribution"
         target_kpi = "gender_distribution"
+
+        if is_gender_compare:
+            male = gender_counts.get("MALE", 0)
+            female = gender_counts.get("FEMALE", 0)
+            trans = gender_counts.get("TRANSGENDER", 0)
+            if female_first:
+                first_name, first_val, second_name, second_val = "Female", female, "Male", male
+            else:
+                first_name, first_val, second_name, second_val = "Male", male, "Female", female
+            if first_val > 0 and second_val > 0:
+                # Scale so the smaller side is 1: "1 : 2.93" or "2.93 : 1".
+                if first_val <= second_val:
+                    ratio = round(second_val / first_val, 2)
+                    ratio_str = f"1 : {ratio:g}"
+                else:
+                    ratio = round(first_val / second_val, 2)
+                    ratio_str = f"{ratio:g} : 1"
+                per_1000 = round(female / male * 1000) if male else 0
+                trans_note = f" and {trans:,} transgender" if trans else ""
+                auth_text = (
+                    f"The {first_name.lower()} to {second_name.lower()} ratio among staff in Goa is **{ratio_str}** "
+                    f"({first_val:,} {first_name.lower()} vs {second_val:,} {second_name.lower()}{trans_note}, "
+                    f"out of {gender_total:,} staff with gender recorded). "
+                    f"That is about {per_1000:,} women for every 1,000 men."
+                )
+            else:
+                ratio, ratio_str = 0, "N/A"
+                auth_text = "A gender ratio cannot be calculated because one of the counts is zero in the records."
+            return {
+                "title": title,
+                "value": ratio_str,
+                "numeric_value": ratio,
+                "category": category,
+                "target_kpi": "gender_ratio",
+                "filter_tag": f"{first_name} : {second_name} Ratio",
+                "matched_slices": {"Male": male, "Female": female},
+                "auth_text": auth_text,
+                "sql": sql.strip(),
+                "slice_id": 6
+            }
 
         if is_female:
             val = gender_counts.get("FEMALE", 0)

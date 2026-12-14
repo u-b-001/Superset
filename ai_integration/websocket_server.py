@@ -117,6 +117,14 @@ except ImportError:
         normalize_query_text = None
 
 try:
+    from ai_integration.scope import check_scope  # type: ignore
+except ImportError:
+    try:
+        from scope import check_scope  # type: ignore
+    except ImportError:
+        check_scope = None
+
+try:
     from ai_integration.chart_engine import align_query_to_charts, DASHBOARD_STATS  # type: ignore
 except ImportError:
     try:
@@ -756,6 +764,30 @@ async def process_chat_query(websocket: Any, payload: Dict[str, Any]):
             "intent_meta": intent_meta,
             "stats": current_stats,
             "extracted_metric": aligned_chart,
+            "total_latency_ms": total_time,
+            "timestamp": time.time()
+        }))
+        return
+
+    # ── Scope gate: answer off-topic / vague questions immediately ──
+    # No subagent matched. Only send the question on to n8n + the LLM if it is
+    # actually about SamarthX data; otherwise reply now instead of waiting minutes.
+    scope_reply = check_scope(question) if check_scope else None
+    if scope_reply:
+        total_time = round((time.time() - start_time) * 1000, 1)
+        logger.info(f"[scope] {question!r} is out of scope; replied without querying ({total_time} ms)")
+        await websocket.send(json.dumps({
+            "type": "chat_response",
+            "question": question,
+            "answer": scope_reply,
+            "out_of_scope": True,
+            "sql": "",
+            "db": "Not queried",
+            "guardrail": guard_info,
+            "intent_meta": {
+                "intent_summary": "Outside the scope of SamarthX school and employee data.",
+                "target_category": "Out of scope"
+            },
             "total_latency_ms": total_time,
             "timestamp": time.time()
         }))

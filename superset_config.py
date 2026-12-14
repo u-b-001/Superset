@@ -414,6 +414,29 @@ def FLASK_APP_MUTATOR(app):
                 import logging
                 logging.getLogger("superset").warning(f"Guardrail evaluation error: {ge}")
 
+            # ── Scope gate: reply to off-topic / vague questions without calling n8n ──
+            try:
+                try:
+                    from ai_integration.scope import check_scope  # type: ignore
+                except ImportError:
+                    from scope import check_scope  # type: ignore
+                scope_reply = check_scope(question)
+            except Exception:
+                scope_reply = None
+            if scope_reply:
+                print(f"[SamarthX AI Chat] Out of scope, replied without querying.", flush=True)
+                return Response(
+                    json.dumps({
+                        "answer": scope_reply,
+                        "out_of_scope": True,
+                        "db": "Not queried",
+                        "guardrail": guard_info,
+                        "total_latency_ms": round((time.time() - start_time) * 1000, 1)
+                    }),
+                    status=200,
+                    headers={'Content-Type': 'application/json', **cors_headers}
+                )
+
             ensure_n8n_running()
 
             n8n_url = os.environ.get('N8N_WEBHOOK_URL', 'http://127.0.0.1:5678/webhook/ai-chat')

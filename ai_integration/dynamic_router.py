@@ -28,6 +28,14 @@ except ImportError:
     from agents.base import BaseAgent  # type: ignore
     from chart_engine import normalize_query_text  # type: ignore
 
+try:
+    from ai_integration.compare_engine import resolve_comparison  # type: ignore
+except ImportError:
+    try:
+        from compare_engine import resolve_comparison  # type: ignore
+    except ImportError:
+        resolve_comparison = None
+
 logger = logging.getLogger("samarthx.router")
 
 # Order breaks score ties.
@@ -57,7 +65,27 @@ def rank_agents(ctx: QueryContext) -> List[Tuple[BaseAgent, float]]:
 def resolve_query(question: str, raw_numeric: Optional[int] = None,
                   dashboard_context: Optional[Dict[str, Any]] = None,
                   today: Optional[date] = None) -> Optional[Dict[str, Any]]:
-    """Route the question to the best subagent and return its chart-aligned answer."""
+    """Route the question to the best subagent and return its chart-aligned answer.
+
+    Comparison questions ("male-female ratio", "aided vs unaided schools") are answered
+    first by compare_engine, which asks the subagents for each group's count."""
+    if resolve_comparison:
+        try:
+            compared = resolve_comparison(
+                question, lambda q: _resolve_single(q, None, dashboard_context, today, log_miss=False))
+        except Exception as e:  # a comparison bug must never block normal answers
+            logger.warning(f"[router] comparison failed on {question!r}: {e}")
+            compared = None
+        if compared:
+            compared["agent"] = "compare"
+            logger.info(f"[router] {question!r} -> compare ({compared.get('filter_tag')})")
+            return compared
+    return _resolve_single(question, raw_numeric, dashboard_context, today)
+
+
+def _resolve_single(question: str, raw_numeric: Optional[int] = None,
+                    dashboard_context: Optional[Dict[str, Any]] = None,
+                    today: Optional[date] = None, log_miss: bool = True) -> Optional[Dict[str, Any]]:
     ctx = build_context(question, raw_numeric, dashboard_context, today)
     ranked = rank_agents(ctx)
     ranking = {a.name: round(s, 2) for a, s in ranked}
@@ -74,7 +102,8 @@ def resolve_query(question: str, raw_numeric: Optional[int] = None,
             logger.info(f"[router] {question!r} -> {agent.name} (scores {ranking})")
             return result
 
-    logger.info(f"[router] {question!r} -> no agent matched (scores {ranking}); falling back to n8n")
+    if log_miss:
+        logger.info(f"[router] {question!r} -> no agent matched (scores {ranking}); falling back to n8n")
     return None
 
 
