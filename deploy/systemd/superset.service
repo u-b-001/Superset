@@ -1,0 +1,37 @@
+[Unit]
+Description=SamarthX Superset Service
+After=network.target postgresql.service samarthx-ws.service samarthx-n8n.service
+Requires=postgresql.service
+Wants=samarthx-ws.service samarthx-n8n.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/superset
+
+EnvironmentFile=/opt/superset/.env
+Environment="SUPERSET_CONFIG_PATH=/opt/superset/superset_config.py"
+Environment="PATH=/opt/superset/venv/bin:/usr/local/bin:/usr/bin:/bin"
+# Prevent each Gunicorn worker from racing to spawn WebSocket/n8n locally
+Environment="AI_SERVICES_MANAGED_EXTERNALLY=true"
+
+ExecStart=/opt/superset/venv/bin/gunicorn \
+    --bind 127.0.0.1:8088 \
+    --workers 4 \
+    --worker-class gthread \
+    --threads 4 \
+    --timeout 600 \
+    --keep-alive 5 \
+    --max-requests 1000 \
+    --max-requests-jitter 100 \
+    --access-logfile /opt/superset/logs/access.log \
+    --error-logfile /opt/superset/logs/error.log \
+    --log-level info \
+    "superset.app:create_app()"
+
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

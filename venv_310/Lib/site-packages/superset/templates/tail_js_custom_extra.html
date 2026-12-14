@@ -1088,11 +1088,14 @@
 
   function getWsUrl(attempt = 0) {
     const rawHost = window.location.hostname;
+    if (window.location.protocol === 'https:') {
+      return `wss://${window.location.host}/ws`;
+    }
     // On localhost or IPv6 loopback, prefer 127.0.0.1 directly to avoid browser IPv6 DNS timeouts on Windows
-    if (!rawHost || rawHost === 'localhost' || rawHost === '::1') {
+    if (!rawHost || rawHost === 'localhost' || rawHost === '127.0.0.1' || rawHost === '::1') {
       return (attempt % 2 === 0) ? `ws://127.0.0.1:${WS_PORT}` : `ws://localhost:${WS_PORT}`;
     }
-    return `ws://${rawHost}:${WS_PORT}`;
+    return (attempt % 2 === 0) ? `ws://${window.location.host}/ws` : `ws://${rawHost}:${WS_PORT}`;
   }
 
   const HTTP_FALLBACK_URL = '/api/ai-chat';
@@ -1950,7 +1953,7 @@
     if (connected) {
       if (chatBadge) {
         chatBadge.classList.remove('disconnected');
-        chatBadge.title = 'Real-time Live Bridge active (Port 5001). Click to refresh connection.';
+        chatBadge.title = `Real-time Live Bridge active (${getWsUrl(wsReconnectAttempts)}). Click to refresh connection.`;
       }
       if (chatText) chatText.textContent = 'Connected';
     } else {
@@ -2739,14 +2742,28 @@
         });
 
         const text = await res.text();
-        if (activeStepperObj) activeStepperObj.remove();
+        if (activeStepperObj) {
+          activeStepperObj.remove();
+          activeStepperObj = null;
+        }
 
         let data;
-        try { data = JSON.parse(text); } catch (e) { data = { answer: text }; }
+        try { data = JSON.parse(text); } catch (e) { data = { answer: res.ok ? text : '' }; }
+
+        if (!res.ok && !data.answer) {
+          failActiveQuery(data.message || `Query request failed (HTTP ${res.status}). Please try again.`);
+          return;
+        }
+        if (data.type === 'error' && !data.answer) {
+          failActiveQuery(data.message || 'Sorry, something went wrong while answering. Please try again.');
+          return;
+        }
 
         data.question = question;
 
-        if (data.stats && data.stats.last_query_metric) {
+        if (data.extracted_metric) {
+          syncDashboardWithAIOutput(data.extracted_metric, data.stats);
+        } else if (data.stats && data.stats.last_query_metric) {
           syncDashboardWithAIOutput(data.stats.last_query_metric, data.stats);
         }
 

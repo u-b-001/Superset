@@ -12,6 +12,13 @@ import logging
 from typing import Dict, Any, Optional, Tuple, List
 import psycopg2
 
+try:
+    from ai_integration.env_loader import DatabaseQueryError, load_project_env
+except ImportError:
+    from env_loader import DatabaseQueryError, load_project_env
+
+load_project_env()
+
 logger = logging.getLogger("samarthx.dynamic_chart_engine")
 
 DB_CONFIGS = {
@@ -37,7 +44,7 @@ DB_CONFIGS = {
 _QUERY_CACHE: Dict[str, Tuple[Any, float]] = {}
 CACHE_TTL_SECONDS = 60.0
 
-def execute_dynamic_query(sql: str, db: str = "employee_db") -> List[Tuple]:
+def execute_dynamic_query(sql: str, db: str = "employee_db", raise_on_error: bool = True) -> List[Tuple]:
     """Executes a read-only SELECT query against the live PostgreSQL database with short-lived TTL caching."""
     now = time.time()
     cache_key = f"{db}::{sql.strip()}"
@@ -46,17 +53,25 @@ def execute_dynamic_query(sql: str, db: str = "employee_db") -> List[Tuple]:
         if now - ts < CACHE_TTL_SECONDS:
             return val
 
+    conn = None
     try:
         conn = psycopg2.connect(**DB_CONFIGS[db])
         cur = conn.cursor()
         cur.execute(sql)
         rows = cur.fetchall()
-        conn.close()
         _QUERY_CACHE[cache_key] = (rows, now)
         return rows
     except Exception as e:
         logger.error(f"Error executing dynamic query against {db}: {e}\nSQL: {sql}")
+        if raise_on_error:
+            raise DatabaseQueryError(f"Database query failed on {db}: {e}") from e
         return []
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 # Management Types Metadata (Patterns & Canonical Labels only - zero hardcoded counts)
 MANAGEMENT_TYPES = {
@@ -926,6 +941,8 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
                     "auth_text": dyn_auth_text,
                     "sql": f"-- Live dynamic query for slice {matched_slice['slice_id']}: {dyn_title}"
                 }
+    except DatabaseQueryError:
+        raise
     except Exception as d_err:
         logger.warning(f"Dynamic catalog fallback error: {d_err}")
 
@@ -936,16 +953,24 @@ class DynamicStatsAccessor(dict):
     """Backwards-compatible dynamic stats dictionary that queries the database live if accessed."""
     def __getitem__(self, key: str) -> Any:
         if key in ("total_schools", "total_schools_onboarded", "slice_23"):
-            rows = execute_dynamic_query("SELECT COUNT(*) FROM goa.schools WHERE is_archived = false AND deleted_at IS NULL;", "org_db")
+            rows = execute_dynamic_query(
+                "SELECT COUNT(*) FROM goa.schools WHERE is_archived = false AND deleted_at IS NULL;",
+                "org_db",
+                raise_on_error=False,
+            )
             tot = rows[0][0] if rows else 0
             return {"title": "Total Schools Onboarded", "total": tot, "slice_name": "Total Schools Onboarded"}
         elif key in ("regular_teachers", "slice_4"):
             sql = "SELECT COUNT(DISTINCT e.id) FROM goa.employees e LEFT JOIN goa.employee_school_associations esa ON e.id = esa.employee_id WHERE esa.associated_school NOT IN ('DHE - TEST', 'PRADNYA DHE TEST SCHOOL', 'SIYA TEST SCHOOL', 'SAMARTHX TEST SCHOOL') AND e.employee_type IN ('TEACHING STAFF', 'ACADEMIC TEACHER', 'VOCATIONAL TEACHER') AND e.nature_of_appointment IN ('1-Regular', 'Regular');"
-            rows = execute_dynamic_query(sql, "employee_db")
+            rows = execute_dynamic_query(sql, "employee_db", raise_on_error=False)
             tot = rows[0][0] if rows else 0
             return {"title": "Regular Teacher", "total": tot, "slice_name": "Regular Teacher"}
         elif key in ("total_employees", "slice_18"):
-            rows = execute_dynamic_query("SELECT COUNT(DISTINCT e.id) FROM goa.employees e WHERE e.deleted_at IS NULL;", "employee_db")
+            rows = execute_dynamic_query(
+                "SELECT COUNT(DISTINCT e.id) FROM goa.employees e WHERE e.deleted_at IS NULL;",
+                "employee_db",
+                raise_on_error=False,
+            )
             tot = rows[0][0] if rows else 0
             return {"title": "Total Employees", "total": tot, "slice_name": "Total Employees"}
         return super().get(key, {})

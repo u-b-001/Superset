@@ -38,6 +38,11 @@ except ImportError:
     from dynamic_catalog import dynamic_catalog as catalog  # type: ignore
     from chart_engine import is_specific_or_adhoc_query  # type: ignore
 
+try:
+    from ai_integration.env_loader import DatabaseQueryError  # type: ignore
+except ImportError:
+    from env_loader import DatabaseQueryError  # type: ignore
+
 _TREND = re.compile(
     r"\b(when|timeline|trend|over\s+time|history|historical|growth|daily|weekly|monthly|yearly|annually|"
     r"(?:day|week|month|year)[\s-]?wise|(?:per|each|by|every)\s+(?:day|week|month|year)|"
@@ -91,7 +96,8 @@ class _Chart:
         return " WHERE " + " AND ".join(conds) if conds else ""
 
     def q(self, sql: str) -> List[tuple]:
-        return catalog.run_sql(self.ds, " ".join(sql.split())) or []
+        rows = catalog.run_sql(self.ds, " ".join(sql.split()), raise_on_error=True)
+        return rows if rows is not None else []
 
     def value(self, start: Optional[date], end: Optional[date]) -> float:
         rows = self.q(f"SELECT {self.metric} FROM {self.src}"

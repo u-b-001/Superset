@@ -134,7 +134,7 @@ if IS_PRODUCTION:
             "font-src": ["'self'", "data:", "https:"],
             "style-src": ["'self'", "'unsafe-inline'", "https:"],
             "script-src": ["'self'", "'unsafe-inline'", "'unsafe-eval'"],
-            "connect-src": ["'self'", "https:"],
+            "connect-src": ["'self'", "https:", "wss:"],
             "worker-src": ["'self'", "blob:"],
             "frame-ancestors": [
                 "'self'",
@@ -294,7 +294,13 @@ OVERRIDE_CSS = """
     }
 """
 
+def _ai_services_managed_externally() -> bool:
+    return os.environ.get("AI_SERVICES_MANAGED_EXTERNALLY", "").strip().lower() in {"1", "true", "yes"}
+
+
 def ensure_n8n_running():
+    if _ai_services_managed_externally():
+        return
     try:
         from ai_integration.service_manager import ensure_n8n_running as _ensure_n8n
         _ensure_n8n(timeout=35.0)
@@ -311,6 +317,8 @@ def ensure_n8n_running():
             pass
 
 def ensure_ai_services_running():
+    if _ai_services_managed_externally():
+        return
     try:
         from ai_integration.service_manager import ensure_all_services
         ensure_all_services(wait_for_ready=False)
@@ -370,146 +378,45 @@ def FLASK_APP_MUTATOR(app):
         guard_info: dict[str, Any] = {
             "status": "SAFE",
             "allowed": True,
-            "model": "gemma2:2b (Ollama)",
-            "check_type": "ollama_slm",
+            "model": "Security Policy Inspector",
+            "check_type": "security_policy",
             "latency_ms": 0.0
         }
         try:
             req_data = request.get_json(silent=True) or {}
             question = req_data.get('question', '')
+            history = req_data.get('history', [])
+            dashboard_context = req_data.get('dashboard_context', {})
+
             print("\n" + "=" * 70, flush=True)
-            print(f"[SamarthX AI Chat] Incoming Question: \"{question}\"", flush=True)
+            print(f"[SamarthX AI Chat (HTTP)] Incoming Question: \"{question}\"", flush=True)
             print("=" * 70, flush=True)
 
-            # ── Open-Source SLM Input Guardrail (Ollama) ──
             try:
-                try:
-                    from ai_integration.guardrails import guardrail  # type: ignore
-                except ImportError:
-                    import sys
-                    from pathlib import Path
-                    ai_int_path = str(Path(__file__).parent / "ai_integration")
-                    if ai_int_path not in sys.path:
-                        sys.path.insert(0, ai_int_path)
-                    from guardrails import guardrail  # type: ignore
+                from ai_integration.query_pipeline import run_query_pipeline  # type: ignore
+            except ImportError:
+                import sys
+                from pathlib import Path
+                ai_int_path = str(Path(__file__).parent / "ai_integration")
+                if ai_int_path not in sys.path:
+                    sys.path.insert(0, ai_int_path)
+                from query_pipeline import run_query_pipeline  # type: ignore
 
-                guard_result = guardrail.evaluate(question)
-                guard_info = guard_result.to_dict()
+            result = run_query_pipeline(
+                raw_question=question,
+                history=history if isinstance(history, list) else [],
+                dashboard_context=dashboard_context if isinstance(dashboard_context, dict) else {},
+                ensure_n8n_fn=None if _ai_services_managed_externally() else ensure_n8n_running,
+                n8n_max_attempts=3,
+            )
+            payload = result.get("payload", {})
+            guard_info = payload.get("guardrail", guard_info)
+            answer_text = payload.get("answer", "")
+            sql_text = payload.get("sql", "")
+            total_latency = payload.get("total_latency_ms", round((time.time() - start_time) * 1000, 1))
 
-                print(f"[Ollama Guardrail] Status: {guard_info.get('status')} | Model: {guard_info.get('model')} | Latency: {guard_info.get('latency_ms')}ms", flush=True)
-                if not guard_result.is_allowed:
-                    print(f"[Ollama Guardrail] 🔴 BLOCKED! Reason: {guard_result.reason} (Category: {guard_result.category})", flush=True)
-                    print("=" * 70 + "\n", flush=True)
-                    return Response(
-                        json.dumps({
-                            "answer": guard_result.message,
-                            "guardrail_blocked": True,
-                            "category": guard_result.category,
-                            "guardrail": guard_info
-                        }),
-                        status=200,
-                        headers={'Content-Type': 'application/json', **cors_headers}
-                    )
-            except Exception as ge:
-                import logging
-                logging.getLogger("superset").warning(f"Guardrail evaluation error: {ge}")
-
-            # ── Scope gate: reply to off-topic / vague questions without calling n8n ──
-            try:
-                try:
-                    from ai_integration.scope import check_scope  # type: ignore
-                except ImportError:
-                    from scope import check_scope  # type: ignore
-                scope_reply = check_scope(question)
-            except Exception:
-                scope_reply = None
-            if scope_reply:
-                print(f"[SamarthX AI Chat] Out of scope, replied without querying.", flush=True)
-                return Response(
-                    json.dumps({
-                        "answer": scope_reply,
-                        "out_of_scope": True,
-                        "db": "Not queried",
-                        "guardrail": guard_info,
-                        "total_latency_ms": round((time.time() - start_time) * 1000, 1)
-                    }),
-                    status=200,
-                    headers={'Content-Type': 'application/json', **cors_headers}
-                )
-
-            ensure_n8n_running()
-
-            n8n_url = os.environ.get('N8N_WEBHOOK_URL', 'http://127.0.0.1:5678/webhook/ai-chat')
-            resp = None
-            for req_attempt in range(3):
-                try:
-                    resp = requests.post(
-                        n8n_url,
-                        json=req_data,
-                        headers={'Content-Type': 'application/json'},
-                        timeout=600
-                    )
-                    break
-                except requests.exceptions.RequestException as re:
-                    if req_attempt < 2:
-                        time.sleep(1.5)
-                    else:
-                        raise re
-
-            if resp is None:
-                error_response = json.dumps({
-                    "answer": "Could not reach the AI service. Make sure n8n is running on port 5678.",
-                    "guardrail": guard_info
-                })
-                return Response(error_response, status=503, headers={'Content-Type': 'application/json', **cors_headers})
-
-            # If the production webhook is not active, try falling back to the test webhook
-            if resp.status_code == 404 and resp.content and b"not registered" in resp.content:
-                test_url = n8n_url.replace('/webhook/', '/webhook-test/')
-                try:
-                    test_resp = requests.post(
-                        test_url,
-                        json=req_data,
-                        headers={'Content-Type': 'application/json'},
-                        timeout=600
-                    )
-                    if test_resp is not None and test_resp.status_code != 404:
-                        resp = test_resp
-                except Exception:
-                    pass
-
-            if resp.status_code == 404:
-                error_response = json.dumps({
-                    "answer": "The AI Chat workflow is loaded in n8n, but it is currently inactive. "
-                              "Please open n8n (http://localhost:5678), open the 'SamarthX AI Chat' workflow, "
-                              "and toggle the 'Active' switch in the top-right corner to ON.",
-                    "guardrail": guard_info
-                })
-                return Response(error_response, status=200, headers={'Content-Type': 'application/json', **cors_headers})
-
-            total_latency = round((time.time() - start_time) * 1000, 1)
-            
-            # Parse and enrich response
-            resp_content = resp.content.decode('utf-8', errors='ignore')
-            resp_json: dict[str, Any] = {}
-            try:
-                parsed_json = json.loads(resp_content)
-                if isinstance(parsed_json, dict):
-                    resp_json.update(parsed_json)
-                else:
-                    resp_json["answer"] = resp_content
-            except Exception:
-                resp_json["answer"] = resp_content
-
-            resp_json["guardrail"] = guard_info
-            resp_json["total_latency_ms"] = total_latency
-
-            answer_text = resp_json.get("answer", "")
-            sql_text = resp_json.get("sql", "")
-
-            # Print rich Ollama & synthesis trace
             print("-" * 70, flush=True)
-            print(f"[Ollama & AI Pipeline Trace]", flush=True)
+            print("[SamarthX AI Pipeline Trace (HTTP)]", flush=True)
             print(f" • Question : {question}", flush=True)
             print(f" • Guardrail: {guard_info.get('status')} ({guard_info.get('model')}, {guard_info.get('latency_ms')}ms)", flush=True)
             if sql_text:
@@ -519,8 +426,8 @@ def FLASK_APP_MUTATOR(app):
             print("=" * 70 + "\n", flush=True)
 
             return Response(
-                json.dumps(resp_json),
-                status=200 if resp.status_code == 200 else resp.status_code,
+                json.dumps(payload),
+                status=int(result.get("status_code", 200)),
                 headers={'Content-Type': 'application/json', **cors_headers}
             )
         except Exception as e:
@@ -528,8 +435,9 @@ def FLASK_APP_MUTATOR(app):
             print(f"[AI Chatbot Error] {str(e)}", flush=True)
             print("=" * 70 + "\n", flush=True)
             error_response = json.dumps({
-                "answer": f"Could not reach the AI service. Make sure n8n is running on port 5678. (Details: {str(e)})",
-                "guardrail": guard_info
+                "answer": f"Unable to process query right now. (Details: {str(e)})",
+                "guardrail": guard_info,
+                "total_latency_ms": total_latency
             })
             return Response(error_response, status=200, headers={'Content-Type': 'application/json', **cors_headers})
 

@@ -20,6 +20,11 @@ from datetime import date
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
+    from ai_integration.env_loader import DatabaseQueryError  # type: ignore
+except ImportError:
+    from env_loader import DatabaseQueryError  # type: ignore
+
+try:
     from ai_integration.agents import CatalogAgent, QueryContext, SchoolAgent, StaffAgent, TimelineAgent  # type: ignore
     from ai_integration.agents.base import BaseAgent  # type: ignore
     from ai_integration.chart_engine import normalize_query_text  # type: ignore
@@ -73,6 +78,8 @@ def resolve_query(question: str, raw_numeric: Optional[int] = None,
         try:
             compared = resolve_comparison(
                 question, lambda q: _resolve_single(q, None, dashboard_context, today, log_miss=False))
+        except DatabaseQueryError:
+            raise
         except Exception as e:  # a comparison bug must never block normal answers
             logger.warning(f"[router] comparison failed on {question!r}: {e}")
             compared = None
@@ -93,6 +100,8 @@ def _resolve_single(question: str, raw_numeric: Optional[int] = None,
     for agent, score in ranked:
         try:
             result = agent.handle(ctx)
+        except DatabaseQueryError:
+            raise
         except Exception as e:
             logger.warning(f"[router] {agent.name} failed on {question!r}: {e}")
             continue

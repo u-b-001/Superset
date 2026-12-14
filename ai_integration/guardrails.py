@@ -22,6 +22,13 @@ import logging
 import requests
 from typing import Dict, Any, Tuple, Optional
 
+try:
+    from ai_integration.env_loader import load_project_env
+except ImportError:
+    from env_loader import load_project_env
+
+load_project_env()
+
 logger = logging.getLogger("samarthx.guardrails")
 if not logger.handlers:
     handler = logging.StreamHandler()
@@ -267,8 +274,6 @@ Output JSON ONLY:
             logger.debug(f"Security validator offline/timed out ({e}). Relying on Layer 1 heuristics.")
         except Exception as e:
             logger.debug(f"Error parsing validator response ({e}). Relying on Layer 1 heuristics.")
-
-        return None
 
         return None
 

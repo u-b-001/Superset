@@ -190,6 +190,10 @@ cp /opt/superset/static/assets/samarthx_logo.png \
 
 cp /opt/superset/static/assets/SXfavicon.svg \
    /opt/superset/venv/lib/python3.10/site-packages/superset/static/assets/images/
+
+# Copy custom AI chat widget & UI templates to Superset's templates folder (REQUIRED on every deploy)
+cp /opt/superset/custom_templates/*.html \
+   /opt/superset/venv/lib/python3.10/site-packages/superset/templates/
 ```
 
 ---
@@ -334,8 +338,9 @@ Paste:
 ```ini
 [Unit]
 Description=SamarthX Superset Service
-After=network.target postgresql.service
+After=network.target postgresql.service samarthx-ws.service samarthx-n8n.service
 Requires=postgresql.service
+Wants=samarthx-ws.service samarthx-n8n.service
 
 [Service]
 Type=simple
@@ -345,14 +350,15 @@ WorkingDirectory=/opt/superset
 
 EnvironmentFile=/opt/superset/.env
 Environment="SUPERSET_CONFIG_PATH=/opt/superset/superset_config.py"
-Environment="PATH=/opt/superset/venv/bin"
+Environment="PATH=/opt/superset/venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="AI_SERVICES_MANAGED_EXTERNALLY=true"
 
 ExecStart=/opt/superset/venv/bin/gunicorn \
     --bind 127.0.0.1:8088 \
     --workers 4 \
     --worker-class gthread \
     --threads 4 \
-    --timeout 300 \
+    --timeout 600 \
     --keep-alive 5 \
     --max-requests 1000 \
     --max-requests-jitter 100 \
@@ -366,6 +372,14 @@ RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
+```
+
+> **Note:** Version-controlled systemd unit files are also included in `deploy/systemd/` (`superset.service`, `samarthx-ws.service`, `samarthx-n8n.service`). Copy all three to `/etc/systemd/system/` so Gunicorn workers do not race to spawn WebSocket/n8n subprocesses:
+> ```bash
+> sudo cp /opt/superset/deploy/systemd/*.service /etc/systemd/system/
+> sudo systemctl daemon-reload
+> sudo systemctl enable --now samarthx-n8n samarthx-ws superset
+> ```
 ```
 
 > **Replace `User=ubuntu` and `Group=ubuntu`** with your actual server username.
@@ -439,6 +453,21 @@ server {
         alias /opt/superset/venv/lib/python3.10/site-packages/superset/static/;
         expires 1y;
         add_header Cache-Control "public, immutable";
+    }
+
+    # Dedicated WebSocket bridge proxy (required for wss://<host>/ws over HTTPS)
+    location /ws {
+        proxy_pass http://127.0.0.1:5001;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_buffering off;
     }
 
     # All other requests go to Gunicorn
@@ -657,6 +686,67 @@ sudo systemctl restart superset
 
 ---
 
+## AI Chat Services, WebSocket Bridge & n8n Provisioning
+
+To ensure the AI Assistant shows `WS: Online` over HTTPS and returns accurate database metrics via both WebSocket (`wss://<host>/ws`) and HTTP fallback (`POST /api/ai-chat`):
+
+1. **Populate AI & Analytics DB environment variables in `/opt/superset/.env`** (see `.env.example`):
+   ```ini
+   DB_USER=postgres
+   DB_PASSWORD=YOUR_ANALYTICS_DB_PASSWORD
+   EMPLOYEE_DB_HOST=172.16.0.119
+   EMPLOYEE_DB_PORT=5432
+   EMPLOYEE_DB_NAME=employee_db
+   ORG_DB_HOST=172.16.0.119
+   ORG_DB_PORT=5432
+   ORG_DB_NAME=org_db
+   AI_SERVICES_MANAGED_EXTERNALLY=true
+   WS_PORT=5001
+   N8N_WEBHOOK_URL=http://127.0.0.1:5678/webhook/ai-chat
+   OLLAMA_URL=http://127.0.0.1:11434
+   ENABLE_SLM_GUARDRAIL=false
+   ```
+
+2. **Install Node.js 20 LTS & n8n globally**:
+   ```bash
+   curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+   sudo apt install -y nodejs
+   sudo npm install -g n8n
+   ```
+
+3. **Deploy the three systemd units from `deploy/systemd/`**:
+   ```bash
+   sudo cp /opt/superset/deploy/systemd/*.service /etc/systemd/system/
+   # Replace User=ubuntu / Group=ubuntu if running under another service user
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now samarthx-n8n samarthx-ws superset
+   ```
+
+4. **Import and activate the n8n workflow**:
+   - Open n8n (`http://127.0.0.1:5678` via SSH tunnel `ssh -L 5678:127.0.0.1:5678 user@172.16.0.106`).
+   - Import `/opt/superset/ai_integration/n8n_workflow.json`.
+   - Set the LLM API key placeholder (`Bearer YOUR_GROQ_API_KEY`, or switch HTTP nodes to your configured Gemini/LLM endpoint) and verify the target model is active.
+   - Configure the two PostgreSQL credential entries named **`SamarthX Data DB`** (`172.16.0.119:5432/employee_db`) and **`SamarthX Org DB`** (`172.16.0.119:5432/org_db`).
+   - Toggle the workflow **Active** so `POST http://127.0.0.1:5678/webhook/ai-chat` responds live.
+
+5. **Sync templates on every pull/deploy**:
+   ```bash
+   cp /opt/superset/custom_templates/*.html /opt/superset/venv/lib/python3.10/site-packages/superset/templates/
+   sudo systemctl restart samarthx-ws superset
+   ```
+
+6. **Verify live connectivity**:
+   ```bash
+   # Check analytics DB connectivity from 172.16.0.106 -> 172.16.0.119
+   /opt/superset/venv/bin/python -c "from ai_integration.chart_engine import execute_dynamic_query; print(execute_dynamic_query('SELECT COUNT(*) FROM employee_profiles WHERE deleted_at IS NULL', 'employee_db'))"
+   # Check systemd services
+   sudo systemctl status samarthx-ws samarthx-n8n superset --no-pager
+   # Check HTTPS/HTTP proxy & WebSocket upgrade headers
+   curl -i -N -H "Connection: Upgrade" -H "Upgrade: websocket" -H "Sec-WebSocket-Version: 13" -H "Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==" https://bot.demosamarthx.du.ac.in/ws | head -n 10
+   ```
+
+---
+
 ## Support Contacts
 
 - **Repository:** https://github.com/Adarshvis/Superset.git
@@ -722,9 +812,10 @@ source venv/bin/activate
 pip install --upgrade pip setuptools wheel
 pip install -r requirement.txt
 
-# Copy custom logos to Superset's static folder (REQUIRED for branding)
+# Copy custom logos & custom AI chat templates to Superset's installed package folders (REQUIRED)
 cp /opt/superset/static/assets/samarthx_logo.png /opt/superset/venv/lib/python3.10/site-packages/superset/static/assets/images/
 cp /opt/superset/static/assets/SXfavicon.svg /opt/superset/venv/lib/python3.10/site-packages/superset/static/assets/images/
+cp /opt/superset/custom_templates/*.html /opt/superset/venv/lib/python3.10/site-packages/superset/templates/
 
 # Restore database from backup
 PGPASSWORD=password psql -h localhost -U superset_user -d superset -f /tmp/superset_backup_PRODUCTION_READY_20260610_145012.sql
@@ -732,52 +823,52 @@ PGPASSWORD=password psql -h localhost -U superset_user -d superset -f /tmp/super
 # Verify restore worked
 PGPASSWORD=password psql -h localhost -U superset_user -d superset -c "SELECT COUNT(*) FROM dashboards;"
 
-# Create .env file
+# Create .env file (update DB_PASSWORD for 172.16.0.119)
 cat > /opt/superset/.env <<'EOF'
 SUPERSET_ENV=production
 EMBEDDED_PORTAL_ORIGIN=https://ga.samarthx.du.ac.in
 SUPERSET_SECRET_KEY=xLR4BWH/02pWs+Pud3Vw777m7XdYdatiyE+EVIKM6kYEKIBrVVMF4Oxo
 GUEST_TOKEN_JWT_SECRET=your-guest-token-secret-change-me
 DATABASE_URI=postgresql+psycopg2://superset_user:password@localhost:5432/superset
+DB_USER=postgres
+DB_PASSWORD=CHANGE_ME_DB_PASSWORD
+EMPLOYEE_DB_HOST=172.16.0.119
+EMPLOYEE_DB_PORT=5432
+EMPLOYEE_DB_NAME=employee_db
+ORG_DB_HOST=172.16.0.119
+ORG_DB_PORT=5432
+ORG_DB_NAME=org_db
+AI_SERVICES_MANAGED_EXTERNALLY=true
+WS_PORT=5001
+N8N_WEBHOOK_URL=http://127.0.0.1:5678/webhook/ai-chat
+OLLAMA_URL=http://127.0.0.1:11434
+ENABLE_SLM_GUARDRAIL=false
 EOF
 
 chmod 600 /opt/superset/.env
 mkdir -p /opt/superset/logs
 
-# Create systemd service
-sudo tee /etc/systemd/system/superset.service > /dev/null <<EOF
-[Unit]
-Description=SamarthX Superset Service
-After=network.target postgresql.service
-Requires=postgresql.service
+# Install Node.js 20 LTS & n8n
+curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
+sudo apt install -y nodejs
+sudo npm install -g n8n
 
-[Service]
-Type=simple
-User=$USER
-Group=$USER
-WorkingDirectory=/opt/superset
-EnvironmentFile=/opt/superset/.env
-Environment="SUPERSET_CONFIG_PATH=/opt/superset/superset_config.py"
-Environment="PATH=/opt/superset/venv/bin"
-ExecStart=/opt/superset/venv/bin/gunicorn --bind 127.0.0.1:8088 --workers 4 --worker-class gthread --threads 4 --timeout 300 --keep-alive 5 --max-requests 1000 --max-requests-jitter 100 --access-logfile /opt/superset/logs/access.log --error-logfile /opt/superset/logs/error.log --log-level info "superset.app:create_app()"
-Restart=always
-RestartSec=10
+# Install systemd services for n8n, WebSocket bridge, and Superset
+sudo cp /opt/superset/deploy/systemd/samarthx-n8n.service /etc/systemd/system/
+sudo cp /opt/superset/deploy/systemd/samarthx-ws.service /etc/systemd/system/
+sudo cp /opt/superset/deploy/systemd/superset.service /etc/systemd/system/
+sudo sed -i "s/User=ubuntu/User=$USER/g; s/Group=ubuntu/Group=$USER/g" /etc/systemd/system/samarthx-n8n.service /etc/systemd/system/samarthx-ws.service /etc/systemd/system/superset.service
 
-[Install]
-WantedBy=multi-user.target
-EOF
-
-# Start Superset service
+# Start services
 sudo systemctl daemon-reload
-sudo systemctl enable superset
-sudo systemctl start superset
-sudo systemctl status superset
+sudo systemctl enable --now samarthx-n8n samarthx-ws superset
+sudo systemctl status samarthx-n8n samarthx-ws superset --no-pager
 
-# Test internal endpoint
+# Test internal endpoints
 sleep 5
 curl http://127.0.0.1:8088/health
 
-# Configure Nginx (HTTP only - SSL added in next step)
+# Configure Nginx (HTTP + /ws WebSocket proxy; certbot adds HTTPS automatically in next step)
 sudo tee /etc/nginx/sites-available/superset > /dev/null <<'EOF'
 server {
     listen 80;
@@ -792,6 +883,20 @@ server {
         alias /opt/superset/venv/lib/python3.10/site-packages/superset/static/;
         expires 1y;
         add_header Cache-Control "public, immutable";
+    }
+
+    location /ws {
+        proxy_pass http://127.0.0.1:5001;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 86400s;
+        proxy_send_timeout 86400s;
+        proxy_buffering off;
     }
     
     location / {

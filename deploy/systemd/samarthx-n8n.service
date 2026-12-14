@@ -1,0 +1,27 @@
+[Unit]
+Description=SamarthX n8n AI Workflow Service
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/superset
+
+EnvironmentFile=/opt/superset/.env
+Environment="PATH=/usr/local/bin:/usr/bin:/bin:/opt/superset/venv/bin"
+# Set N8N_HOST=127.0.0.1 if external access to port 5678 is not required
+Environment="N8N_HOST=0.0.0.0"
+Environment="N8N_PORT=5678"
+Environment="NODE_OPTIONS=--max-old-space-size=4096"
+
+ExecStart=/usr/bin/env n8n start
+
+Restart=always
+RestartSec=10
+
+StandardOutput=append:/opt/superset/logs/n8n.log
+StandardError=append:/opt/superset/logs/n8n_error.log
+
+[Install]
+WantedBy=multi-user.target

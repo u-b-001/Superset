@@ -1,0 +1,24 @@
+[Unit]
+Description=SamarthX AI WebSocket Live Bridge Service
+After=network.target postgresql.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/superset
+
+EnvironmentFile=/opt/superset/.env
+Environment="PATH=/opt/superset/venv/bin:/usr/local/bin:/usr/bin:/bin"
+Environment="PYTHONUNBUFFERED=1"
+
+ExecStart=/opt/superset/venv/bin/python -m ai_integration.websocket_server
+
+Restart=always
+RestartSec=5
+
+StandardOutput=append:/opt/superset/logs/websocket.log
+StandardError=append:/opt/superset/logs/websocket_error.log
+
+[Install]
+WantedBy=multi-user.target

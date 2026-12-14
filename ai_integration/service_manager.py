@@ -23,8 +23,16 @@ import threading
 import subprocess
 import urllib.request
 import urllib.error
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Optional, List, Tuple, Dict, Any, Set
+from typing import Optional, List, Tuple, Dict, Any, Set, Iterator
+
+try:
+    from ai_integration.env_loader import load_project_env
+except ImportError:
+    from env_loader import load_project_env
+
+load_project_env()
 
 # Ensure UTF-8 stdout formatting on Windows console to prevent cp1252 encoding crashes
 try:
@@ -62,6 +70,55 @@ WS_HOST = "127.0.0.1"
 _watchdog_thread: Optional[threading.Thread] = None
 _watchdog_running: bool = False
 _watchdog_lock = threading.Lock()
+
+
+def is_managed_externally() -> bool:
+    """Return True when systemd or another external supervisor owns n8n & WebSocket services."""
+    return os.environ.get("AI_SERVICES_MANAGED_EXTERNALLY", "").strip().lower() in ("1", "true", "yes")
+
+
+@contextmanager
+def _service_process_lock() -> Iterator[None]:
+    """Cross-process file lock so multi-worker Gunicorn never races to start/kill ports."""
+    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+    lock_path = LOGS_DIR / ".service_manager.lock"
+    fh = None
+    locked = False
+    try:
+        fh = open(lock_path, "a+")
+        if os.name == "nt":
+            import msvcrt
+            for _ in range(40):
+                try:
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(0.1)
+        else:
+            import fcntl
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        yield
+    except Exception:
+        yield
+    finally:
+        if fh is not None:
+            try:
+                if locked:
+                    if os.name == "nt":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except Exception:
+                pass
+            try:
+                fh.close()
+            except Exception:
+                pass
 
 
 def is_port_open(host: str, port: int, timeout: float = 0.8) -> bool:
@@ -138,7 +195,8 @@ def kill_process_on_port(port: int) -> bool:
 def find_n8n_command() -> List[str]:
     """
     Determines the best command to start n8n across Windows, Linux, and Mac.
-    Prioritizes node with direct n8n bin path, then npm bin, then system PATH.
+    Checks AppData on Windows, system PATH, and standard Linux/NVM prefixes
+    so restricted systemd PATH environments still locate n8n/node cleanly.
     """
     # 1. Check user AppData global npm directory on Windows
     appdata = os.environ.get("APPDATA", "")
@@ -157,9 +215,20 @@ def find_n8n_command() -> List[str]:
     if n8n_path:
         return [n8n_path, "start"]
 
-    node_path = shutil.which("node")
-    if node_path:
-        return ["n8n", "start"]
+    # 3. Probe standard Linux/macOS binary locations & nvm in case PATH is stripped (e.g. systemd)
+    extra_bins = [
+        Path("/usr/local/bin/n8n"),
+        Path("/usr/bin/n8n"),
+        Path.home() / ".npm-global" / "bin" / "n8n",
+    ]
+    nvm_versions = Path.home() / ".nvm" / "versions" / "node"
+    if nvm_versions.exists():
+        for candidate in sorted(nvm_versions.glob("*/bin/n8n"), reverse=True):
+            extra_bins.append(candidate)
+
+    for candidate in extra_bins:
+        if candidate.exists():
+            return [str(candidate), "start"]
 
     # Default fallback
     return ["n8n", "start"]
@@ -179,6 +248,14 @@ def start_n8n_process(force_restart: bool = False) -> Optional[subprocess.Popen[
     logger.info(f"Launching n8n service: {' '.join(cmd)}")
 
     env = os.environ.copy()
+    if os.name != "nt":
+        # Ensure node binary directory is in PATH even under restricted systemd PATH
+        extra_dirs = [str(Path(cmd[0]).parent), "/usr/local/bin", "/usr/bin", "/bin"]
+        existing = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+        for d in extra_dirs:
+            if d and d not in existing:
+                existing.append(d)
+        env["PATH"] = os.pathsep.join(existing)
     env["NODE_OPTIONS"] = "--max-old-space-size=4096"
     env.setdefault("N8N_HOST", "0.0.0.0")
     env.setdefault("N8N_PORT", str(N8N_PORT))
@@ -241,11 +318,14 @@ def start_websocket_process(force_restart: bool = False) -> Optional[subprocess.
         logger.error(f"WebSocket server script not found at {WS_SCRIPT}")
         return None
 
-    venv_python = PROJECT_ROOT / "venv_310" / "Scripts" / "python.exe"
-    if venv_python.exists():
-        python_exe = venv_python
-    else:
-        python_exe = sys.executable or "python"
+    candidate_pythons = [
+        PROJECT_ROOT / "venv_310" / "Scripts" / "python.exe",
+        PROJECT_ROOT / "venv" / "Scripts" / "python.exe",
+        PROJECT_ROOT / "venv" / "bin" / "python",
+        PROJECT_ROOT / "venv_310" / "bin" / "python",
+        Path("/opt/superset/venv/bin/python"),
+    ]
+    python_exe: Any = next((p for p in candidate_pythons if p.exists()), sys.executable or "python")
     cmd = [str(python_exe), str(WS_SCRIPT)]
     logger.info(f"Launching WebSocket Server: {' '.join(cmd)}")
 
@@ -329,35 +409,46 @@ def wait_for_websocket(timeout: float = 15.0, poll_interval: float = 0.5) -> boo
     return False
 
 
-def ensure_n8n_running(timeout: float = 60.0) -> bool:
+def ensure_n8n_running(timeout: float = 60.0, force_local: bool = False) -> bool:
     """
     Guarantees n8n is running and responding.
-    If not running, starts it and waits for readiness.
+    If not running, starts it (unless externally managed) and waits for readiness.
     """
     if is_n8n_http_ready():
         return True
+    if not force_local and is_managed_externally():
+        return False
 
-    start_n8n_process()
+    with _service_process_lock():
+        if not is_n8n_http_ready():
+            start_n8n_process()
     return wait_for_n8n(timeout=timeout)
 
 
-def ensure_websocket_running(timeout: float = 15.0) -> bool:
+def ensure_websocket_running(timeout: float = 15.0, force_local: bool = False) -> bool:
     """
     Guarantees the WebSocket server is running.
-    If not running, starts it and waits for readiness.
+    If not running, starts it (unless externally managed) and waits for readiness.
     """
     if is_websocket_ready():
         return True
+    if not force_local and is_managed_externally():
+        return False
 
-    start_websocket_process()
+    with _service_process_lock():
+        if not is_websocket_ready():
+            start_websocket_process()
     return wait_for_websocket(timeout=timeout)
 
 
 def start_service_watchdog(interval: float = 5.0) -> None:
     """
     Starts a persistent daemon thread that monitors both n8n and WebSocket server.
-    If either service stops responding or crashes, the watchdog immediately revives it.
+    Skipped when services are managed externally by systemd.
     """
+    if is_managed_externally():
+        return
+
     global _watchdog_thread, _watchdog_running
     with _watchdog_lock:
         if _watchdog_thread is not None and _watchdog_thread.is_alive():
@@ -369,17 +460,19 @@ def start_service_watchdog(interval: float = 5.0) -> None:
             while _watchdog_running:
                 try:
                     time.sleep(interval)
-                    # Check WebSocket server
                     if not is_websocket_ready(timeout=0.8):
-                        logger.warning("Watchdog: WebSocket server not responding on port 5001. Auto-reviving...")
-                        start_websocket_process(force_restart=True)
-                        wait_for_websocket(timeout=10.0)
+                        with _service_process_lock():
+                            if not is_websocket_ready(timeout=0.8):
+                                logger.warning("Watchdog: WebSocket server not responding on port 5001. Auto-reviving...")
+                                start_websocket_process(force_restart=True)
+                                wait_for_websocket(timeout=10.0)
 
-                    # Check n8n service
                     if not is_n8n_http_ready(timeout=1.5):
-                        logger.warning("Watchdog: n8n service not responding on port 5678. Auto-reviving...")
-                        start_n8n_process(force_restart=True)
-                        wait_for_n8n(timeout=30.0)
+                        with _service_process_lock():
+                            if not is_n8n_http_ready(timeout=1.5):
+                                logger.warning("Watchdog: n8n service not responding on port 5678. Auto-reviving...")
+                                start_n8n_process(force_restart=True)
+                                wait_for_n8n(timeout=30.0)
                 except Exception as ex:
                     logger.debug(f"Watchdog loop exception: {ex}")
 
@@ -391,22 +484,28 @@ def start_service_watchdog(interval: float = 5.0) -> None:
         _watchdog_thread.start()
 
 
-def ensure_all_services(wait_for_ready: bool = True, timeout: float = 60.0) -> Dict[str, bool]:
+def ensure_all_services(wait_for_ready: bool = True, timeout: float = 60.0, force_local: bool = False) -> Dict[str, bool]:
     """
     Ensures both n8n and WebSocket server are running and verified ready.
-    Also starts the standing watchdog thread so services remain self-healing forever.
+    Uses a cross-process lock so Gunicorn workers never race.
     """
+    if not force_local and is_managed_externally():
+        return {
+            "n8n": is_n8n_http_ready(timeout=1.0),
+            "websocket": is_websocket_ready(timeout=0.8),
+        }
+
     status = {"n8n": False, "websocket": False}
+    with _service_process_lock():
+        if not is_n8n_http_ready():
+            start_n8n_process()
+        else:
+            status["n8n"] = True
 
-    if not is_n8n_http_ready():
-        start_n8n_process()
-    else:
-        status["n8n"] = True
-
-    if not is_websocket_ready():
-        start_websocket_process()
-    else:
-        status["websocket"] = True
+        if not is_websocket_ready():
+            start_websocket_process()
+        else:
+            status["websocket"] = True
 
     if wait_for_ready:
         if not status["n8n"]:
@@ -414,7 +513,6 @@ def ensure_all_services(wait_for_ready: bool = True, timeout: float = 60.0) -> D
         if not status["websocket"]:
             status["websocket"] = wait_for_websocket(timeout=15.0)
 
-    # Start the continuous watchdog daemon thread
     start_service_watchdog(interval=5.0)
 
     return status
@@ -469,7 +567,7 @@ def main():
         print("=" * 50 + "\n")
     elif action == "start":
         print("\n[SamarthX] Starting AI Integration Services...")
-        res = ensure_all_services(wait_for_ready=True)
+        res = ensure_all_services(wait_for_ready=True, force_local=True)
         print(f" * n8n Service      : {'[OK] ONLINE' if res['n8n'] else '[!] FAILED'}")
         print(f" * WebSocket Server : {'[OK] ONLINE' if res['websocket'] else '[!] FAILED'}")
         print(" * Service Watchdog : [OK] ACTIVE\n")
@@ -480,12 +578,12 @@ def main():
         print("\n[SamarthX] Restarting AI Integration Services...")
         stop_all_services()
         time.sleep(1.0)
-        res = ensure_all_services(wait_for_ready=True)
+        res = ensure_all_services(wait_for_ready=True, force_local=True)
         print(f" * n8n Service      : {'[OK] ONLINE' if res['n8n'] else '[!] FAILED'}")
         print(f" * WebSocket Server : {'[OK] ONLINE' if res['websocket'] else '[!] FAILED'}\n")
     elif action == "watchdog":
         print("\n[SamarthX] Starting persistent Service Watchdog (Press Ctrl+C to stop)...")
-        ensure_all_services(wait_for_ready=True)
+        ensure_all_services(wait_for_ready=True, force_local=True)
         try:
             while True:
                 time.sleep(1.0)

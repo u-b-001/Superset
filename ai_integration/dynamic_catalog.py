@@ -18,6 +18,13 @@ from typing import Dict, Any, List, Optional, Tuple, Set
 from pathlib import Path
 import psycopg2
 
+try:
+    from ai_integration.env_loader import DatabaseQueryError, load_project_env
+except ImportError:
+    from env_loader import DatabaseQueryError, load_project_env
+
+load_project_env()
+
 logger = logging.getLogger("samarthx.dynamic_catalog")
 if not logger.handlers:
     handler = logging.StreamHandler(sys.stdout)
@@ -335,27 +342,33 @@ class SupersetDynamicCatalog:
         dialect = {"postgresql": "PostgreSQL", "postgres": "PostgreSQL", "mysql": "MySQL"}.get(m.group(1), m.group(1))
         return f"{dialect} ({m.group(2)})"
 
-    def run_sql(self, dataset: Dict[str, Any], sql: str, ttl: float = 60.0) -> Optional[List[tuple]]:
-        """Runs a read-only query against the dataset's database. Returns None on error."""
+    def run_sql(self, dataset: Dict[str, Any], sql: str, ttl: float = 60.0, raise_on_error: bool = False) -> Optional[List[tuple]]:
+        """Runs a read-only query against the dataset's database. Returns None or raises DatabaseQueryError on error."""
         key = f"{dataset.get('id')}::{sql}"
         cached = self._sql_cache.get(key)
         if cached and time.time() - cached[1] < ttl:
             return cached[0]
+        conn = None
         try:
             conn = psycopg2.connect(self.db_uri_for(dataset), connect_timeout=5)
-            try:
-                conn.set_session(readonly=True, autocommit=True)
-                cur = conn.cursor()
-                cur.execute("SET statement_timeout = 15000")
-                cur.execute(sql)
-                rows = cur.fetchall()
-            finally:
-                conn.close()
+            conn.set_session(readonly=True, autocommit=True)
+            cur = conn.cursor()
+            cur.execute("SET statement_timeout = 15000")
+            cur.execute(sql)
+            rows = cur.fetchall()
             self._sql_cache[key] = (rows, time.time())
             return rows
         except Exception as e:
             logger.warning(f"Query failed on dataset {dataset.get('table_name')}: {e}\nSQL: {sql}")
+            if raise_on_error:
+                raise DatabaseQueryError(f"Query failed on dataset {dataset.get('table_name')}: {e}") from e
             return None
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     @staticmethod
     def from_clause(dataset: Dict[str, Any]) -> str:
@@ -551,7 +564,7 @@ class SupersetDynamicCatalog:
 
         except Exception as e:
             logger.warning(f"Error computing live value for slice {s_id} ({slice_info.get('slice_name')}): {e}")
-            return None, {}
+            raise DatabaseQueryError(f"Live slice query failed for {slice_info.get('slice_name')}: {e}") from e
 
     def extract_metric_for_query(self, slice_info: Dict[str, Any], question: str) -> Tuple[Optional[int], str, Dict[str, int]]:
         """
