@@ -53,13 +53,20 @@ except ImportError:
         align_query_to_charts = None
 
 try:
-    from ai_integration.scope import check_region, check_scope  # type: ignore
+    from ai_integration.scope import check_scope  # type: ignore
 except ImportError:
     try:
-        from scope import check_region, check_scope  # type: ignore
+        from scope import check_scope  # type: ignore
     except ImportError:
         check_scope = None
-        check_region = None
+
+try:
+    from ai_integration.term_check import check_question_terms  # type: ignore
+except ImportError:
+    try:
+        from term_check import check_question_terms  # type: ignore
+    except ImportError:
+        check_question_terms = None
 
 try:
     from ai_integration.service_manager import ensure_n8n_running, is_n8n_http_ready  # type: ignore
@@ -147,11 +154,15 @@ def extract_stats_from_output(
     answer: str,
     sql: str = "",
     dashboard_context: Optional[Dict[str, Any]] = None,
+    align_to_charts: bool = True,
 ) -> Dict[str, Any]:
     """
     Extract KPI numbers, entity mappings, filter tags, and categorical breakdown
     using the dynamic chart alignment engine. Raises DatabaseQueryError if the
     database itself failed.
+
+    Pass ``align_to_charts=False`` when the question filters on something no chart
+    applies; the chart's figure would otherwise replace the n8n answer.
     """
     q_norm = normalize_query_text(question) if normalize_query_text else question
     q_lower = q_norm.lower()
@@ -178,7 +189,9 @@ def extract_stats_from_output(
 
     aligned = None
     try:
-        if resolve_query:
+        if not align_to_charts:
+            pass
+        elif resolve_query:
             aligned = resolve_query(question, raw_numeric, dashboard_context=dashboard_context)
         elif align_query_to_charts:
             aligned = align_query_to_charts(question, raw_numeric, dashboard_context=dashboard_context)
@@ -535,14 +548,22 @@ def run_query_pipeline(
         "guardrail": guard_info,
     })
 
-    # Region gate: the data is Goa-only, so a question about another state or city must
-    # be refused here. Otherwise the agents would answer it with the Goa figure.
-    region_reply = check_region(question) if check_region else None
-    if region_reply:
+    # Filter-term check, driven by the Superset catalog and the live data (term_check.py).
+    # A place or name that is in no record ("schools in Pune") is refused. One that is in
+    # the records but in no chart ("schools in Margao") skips the chart agents, which would
+    # ignore it and return the overall total, and goes to text-to-SQL instead.
+    term_result: Optional[Dict[str, Any]] = None
+    if check_question_terms:
+        try:
+            term_result = check_question_terms(question)
+        except Exception as te:
+            logger.warning(f"Filter-term check error: {te}")
+    if term_result and term_result.get("action") == "refuse":
         return _out_of_scope_result(
-            question, region_reply, guard_info, start_time,
-            "Outside Goa: SamarthX data covers Goa only.",
+            question, term_result["message"], guard_info, start_time,
+            "Asks about a place or name that is not in the SamarthX data.",
         )
+    use_chart_agents = not (term_result and term_result.get("action") == "adhoc")
 
     # Step 2: Deterministic Subagent / Chart-Aligned SQL Resolution
     _emit_step(on_step, {
@@ -555,7 +576,9 @@ def run_query_pipeline(
     aligned_chart = None
     db_error_detail: Optional[str] = None
     try:
-        if resolve_query:
+        if not use_chart_agents:
+            logger.info(f"Skipping chart agents: {term_result.get('terms')} must be filtered by text-to-SQL")
+        elif resolve_query:
             aligned_chart = resolve_query(question, dashboard_context=dashboard_context)
         elif align_query_to_charts:
             aligned_chart = align_query_to_charts(question, dashboard_context=dashboard_context)
@@ -719,6 +742,7 @@ def run_query_pipeline(
             answer_text,
             sql_text,
             dashboard_context=dashboard_context,
+            align_to_charts=use_chart_agents,
         )
     except DatabaseQueryError:
         extracted_metric = {

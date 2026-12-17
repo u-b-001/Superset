@@ -10,6 +10,7 @@ injects a brand-new synthetic timeline chart to prove new charts are picked up a
 
 import copy
 import os
+import re
 import sys
 from datetime import date
 
@@ -18,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agents.date_parser import parse_temporal  # noqa: E402
 from dynamic_catalog import dynamic_catalog  # noqa: E402
 from dynamic_router import build_context, rank_agents, resolve_query  # noqa: E402
-from scope import check_region  # noqa: E402
+from term_check import _is_known, _vocabulary, check_question_terms, coverage_label  # noqa: E402
 
 TODAY = date(2026, 11, 16)
 failures = 0
@@ -51,33 +52,46 @@ for q, want in cases:
     spec = parse_temporal(q, TODAY)
     check(q, (spec.mode, spec.start, spec.end) if spec else None, want)
 
-print("\nRegion gate (True = refused as outside Goa)")
-region_cases = [
-    ("how many employees in samarthx pune", True),
-    ("how many teachers in maharashtra", True),
-    ("how many schools in tamil nadu", True),
-    ("number of staff in new delhi", True),
-    ("teachers from jalgaon district", True),
-    ("how many teachers in india", True),
-    ("compare goa and karnataka schools", True),
-    ("show teachers across all states", True),
-    ("how many employees in goa", False),
-    ("how many teachers in goa, india", False),
-    ("how many schools in bardez taluka", False),
-    ("how many schools in north goa district", False),
-    ("how many teachers in panaji city", False),
-    ("how many schools in each district", False),
-    ("how many tamil medium schools", False),
-    ("how many punjabi teachers", False),
-    ("how many primary schools", False),
-    ("male female ratio of teachers", False),
-]
-for q, want in region_cases:
-    check(q, check_region(q) is not None, want)
-
 if not dynamic_catalog.refresh():
     print("\nSuperset metadata DB unreachable — skipping routing tests.")
     sys.exit(1 if failures else 0)
+
+# ── Filter terms: decided from the catalog and the live data, no place lists ──
+print(f"\nFilter terms (data covers: {coverage_label()})")
+term_cases = [
+    # in no record at all -> refused
+    ("how many schools are in pune?", "refuse"),
+    ("how many emloyees are in pune", "refuse"),
+    ("how many employees in samarthx pune", "refuse"),
+    ("how many teachers in maharashtra", "refuse"),
+    ("show teachers across all states", "refuse"),
+    # every word comes from the charts, datasets or their values -> answered as usual
+    ("how many employees in goa", None),
+    ("how many schools in goa", None),
+    ("teachers in secondary schools", None),
+    ("how many teachers in english medium schools", None),
+    ("schools onboarded in may 2025", None),
+    ("how many teachers in the state", None),
+    ("how many non teaching staff in goa", None),
+    ("teachers with more than 20 years experience", None),
+]
+for q, want in term_cases:
+    r = check_question_terms(q)
+    check(q, r and r["action"], want)
+
+# A word taken from a real school name is in the data but in no chart -> text-to-SQL.
+vocab = _vocabulary()
+school_word = None
+for ds in dynamic_catalog.datasets.values():
+    if "school_name" in (ds.get("columns") or {}):
+        rows = dynamic_catalog.run_sql(
+            ds, f"SELECT school_name FROM {dynamic_catalog.from_clause(ds)} WHERE school_name IS NOT NULL LIMIT 300;") or []
+        school_word = next((w for (name,) in rows for w in re.findall(r"[a-z]{5,}", (name or "").lower())
+                            if not _is_known(w, vocab)), None)
+        break
+if school_word:
+    r = check_question_terms(f"how many schools in {school_word}")
+    check(f"word from a school name ({school_word!r}) -> text-to-SQL", r and r["action"], "adhoc")
 
 ts = dynamic_catalog.time_series_slices()
 print(f"\nDiscovered time-series charts: {[(s['slice_id'], s['slice_name']) for s in ts]}")
