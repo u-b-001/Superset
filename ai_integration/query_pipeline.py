@@ -5,9 +5,10 @@ Single source of truth used by both:
 1. Real-time WebSocket server (`websocket_server.py`)
 2. Superset HTTP fallback proxy (`/api/ai-chat` in `superset_config.py`)
 
-Ensures identical security guardrails, multi-agent chart routing, comparison
-ratios, scope gating, live PostgreSQL querying, n8n fallback, and KPI payload
-extraction regardless of transport.
+Ensures identical guardrails, multi-agent chart routing, comparison ratios,
+live PostgreSQL querying, n8n fallback, and KPI payload extraction regardless of
+transport. Every block (attacks, off-topic, greetings, places outside the data)
+is decided by the guardrail in `guardrails.py`; nothing else here refuses a question.
 ═══════════════════════════════════════════════════════════════════════════════
 """
 
@@ -51,22 +52,6 @@ except ImportError:
         from chart_engine import align_query_to_charts  # type: ignore
     except ImportError:
         align_query_to_charts = None
-
-try:
-    from ai_integration.scope import check_scope  # type: ignore
-except ImportError:
-    try:
-        from scope import check_scope  # type: ignore
-    except ImportError:
-        check_scope = None
-
-try:
-    from ai_integration.term_check import check_question_terms  # type: ignore
-except ImportError:
-    try:
-        from term_check import check_question_terms  # type: ignore
-    except ImportError:
-        check_question_terms = None
 
 try:
     from ai_integration.service_manager import ensure_n8n_running, is_n8n_http_ready  # type: ignore
@@ -435,37 +420,6 @@ def _record_stats(stats_state: Dict[str, Any], extracted_metric: Dict[str, Any],
             stats_state["non_teaching_staff"] = val
 
 
-def _out_of_scope_result(
-    question: str,
-    reply: str,
-    guard_info: Dict[str, Any],
-    start_time: float,
-    intent_summary: str,
-) -> Dict[str, Any]:
-    """A polite refusal that queries nothing and is not broadcast to other windows."""
-    total_time = round((time.time() - start_time) * 1000, 1)
-    logger.info(f"[scope] {question!r} is out of scope; replied without querying ({total_time} ms)")
-    return {
-        "status_code": 200,
-        "should_broadcast": False,
-        "payload": {
-            "type": "chat_response",
-            "question": question,
-            "answer": reply,
-            "out_of_scope": True,
-            "sql": "",
-            "db": "Not queried",
-            "guardrail": guard_info,
-            "intent_meta": {
-                "intent_summary": intent_summary,
-                "target_category": "Out of scope",
-            },
-            "total_latency_ms": total_time,
-            "timestamp": time.time(),
-        },
-    }
-
-
 def run_query_pipeline(
     raw_question: str,
     history: Optional[List[Dict[str, Any]]] = None,
@@ -507,21 +461,30 @@ def run_query_pipeline(
         "message": "Step 1: Validating query parameters...",
     })
 
-    guard_info: Dict[str, Any] = {
-        "status": "SAFE",
-        "allowed": True,
-        "model": "Security Policy Inspector",
-        "check_type": "security_policy",
+    # The guardrail is the only place a question is blocked (guardrails.py). It fails
+    # closed: if it is missing or raises, the question is blocked, never let through.
+    unavailable_info: Dict[str, Any] = {
+        "status": "BLOCKED",
+        "allowed": False,
+        "kind": "unavailable",
+        "category": "guardrail_unavailable",
+        "message": ("The safety check is unavailable right now, so I can't answer this question. "
+                    "Please try again in a moment."),
+        "model": "Guardrail",
+        "check_type": "unavailable",
         "latency_ms": 0.0,
     }
     if guardrail:
         try:
-            guard_result = guardrail.evaluate(question)
-            guard_info = guard_result.to_dict()
+            guard_info: Dict[str, Any] = guardrail.evaluate(question).to_dict()
         except Exception as ge:
-            logger.warning(f"Guardrail evaluation error: {ge}")
+            logger.error(f"Guardrail evaluation error, blocking the question: {ge}")
+            guard_info = dict(unavailable_info, reason=f"Guardrail error: {ge}")
+    else:
+        logger.error("Guardrail module is not available, blocking the question")
+        guard_info = dict(unavailable_info, reason="Guardrail module not loaded")
 
-    if not guard_info.get("allowed", True):
+    if not guard_info.get("allowed", False):
         total_time = round((time.time() - start_time) * 1000, 1)
         stats_state["guardrail_status"] = "BLOCKED"
         return {
@@ -530,8 +493,11 @@ def run_query_pipeline(
             "payload": {
                 "type": "chat_response",
                 "question": question,
-                "answer": str(guard_info.get("message") or "Query was blocked by security guardrails."),
+                "answer": str(guard_info.get("message") or "This question was blocked by the guardrail."),
                 "guardrail_blocked": True,
+                # Scope blocks (greeting, off topic, outside the region) are ordinary replies,
+                # not security notices; the widget words them differently.
+                "out_of_scope": guard_info.get("kind") == "scope",
                 "category": guard_info.get("category", "safety"),
                 "guardrail": guard_info,
                 "total_latency_ms": total_time,
@@ -548,22 +514,11 @@ def run_query_pipeline(
         "guardrail": guard_info,
     })
 
-    # Filter-term check, driven by the Superset catalog and the live data (term_check.py).
-    # A place or name that is in no record ("schools in Pune") is refused. One that is in
-    # the records but in no chart ("schools in Margao") skips the chart agents, which would
-    # ignore it and return the overall total, and goes to text-to-SQL instead.
-    term_result: Optional[Dict[str, Any]] = None
-    if check_question_terms:
-        try:
-            term_result = check_question_terms(question)
-        except Exception as te:
-            logger.warning(f"Filter-term check error: {te}")
-    if term_result and term_result.get("action") == "refuse":
-        return _out_of_scope_result(
-            question, term_result["message"], guard_info, start_time,
-            "Asks about a place or name that is not in the SamarthX data.",
-        )
-    use_chart_agents = not (term_result and term_result.get("action") == "adhoc")
+    # The guardrail's data grounding reports names that are in the records but in no chart
+    # ("schools in Margao"). The chart agents would ignore such a filter and return the
+    # overall total, so the question goes to text-to-SQL instead.
+    adhoc_terms = guard_info.get("adhoc_terms") or []
+    use_chart_agents = not adhoc_terms
 
     # Step 2: Deterministic Subagent / Chart-Aligned SQL Resolution
     _emit_step(on_step, {
@@ -577,7 +532,7 @@ def run_query_pipeline(
     db_error_detail: Optional[str] = None
     try:
         if not use_chart_agents:
-            logger.info(f"Skipping chart agents: {term_result.get('terms')} must be filtered by text-to-SQL")
+            logger.info(f"Skipping chart agents: {adhoc_terms} must be filtered by text-to-SQL")
         elif resolve_query:
             aligned_chart = resolve_query(question, dashboard_context=dashboard_context)
         elif align_query_to_charts:
@@ -624,14 +579,6 @@ def run_query_pipeline(
                 "timestamp": time.time(),
             },
         }
-
-    # Scope gate: reject greetings/off-topic queries without hitting n8n
-    scope_reply = check_scope(question) if check_scope else None
-    if scope_reply:
-        return _out_of_scope_result(
-            question, scope_reply, guard_info, start_time,
-            "Outside the scope of SamarthX school and employee data.",
-        )
 
     # Step 3: Ad-hoc Text-to-SQL via n8n
     _emit_step(on_step, {

@@ -19,11 +19,14 @@ live data, what should happen:
     unknown, not in the data a word that appears nowhere in the records ("Pune")
                              -> "refuse": say there are no records for it
 
-No place names are listed here. The vocabulary comes from the Superset metadata database,
-and the region the data covers comes from the dataset schema names (for example "goa"),
-so new dashboards, datasets and regions are picked up without code changes.
+No place names or topic words are listed here. The vocabulary comes from the Superset
+metadata database, and the region the data covers comes from the dataset schema names
+(for example "goa"), so new dashboards, datasets and regions are picked up without code
+changes.
 
-``query_pipeline.run_query_pipeline`` calls ``check_question_terms`` after the guardrail.
+This is layer 1 of the guardrail: ``guardrails.SLMInputGuardrail.evaluate`` calls
+``check_question_terms`` and blocks on "refuse". Questions that are about other regions
+without naming one ("across all states") are left to the guardrail model.
 """
 
 import logging
@@ -34,11 +37,9 @@ from typing import Any, Dict, List, Optional, Set, Tuple
 try:
     from ai_integration.agents.text_match import STOP_WORDS, stem, stems_of  # type: ignore
     from ai_integration.dynamic_catalog import dynamic_catalog as catalog  # type: ignore
-    from ai_integration.scope import _DOMAIN_SIGNAL as DOMAIN_SIGNAL  # type: ignore
 except ImportError:
     from agents.text_match import STOP_WORDS, stem, stems_of  # type: ignore
     from dynamic_catalog import dynamic_catalog as catalog  # type: ignore
-    from scope import _DOMAIN_SIGNAL as DOMAIN_SIGNAL  # type: ignore
 
 logger = logging.getLogger("samarthx.term_check")
 
@@ -48,14 +49,6 @@ _LEAD = re.compile(r"\b(?:in|from|at|within|across|near|around)\s+")
 _PHRASE_END = re.compile(r"[?,.;:!()\"]|\b(?:and|or|vs|versus|with|for|who|that|which|where)\b")
 _WORD = re.compile(r"[a-z0-9]+")
 _NUMBER = re.compile(r"\d+(?:st|nd|rd|th)?")
-
-# Questions about many regions at once ("other states", "across India"). This is
-# wording, not place names: the data covers one region, so such questions are refused.
-_MULTI_REGION = re.compile(
-    r"\b(other|all|each|every|different|neighbou?ring)\s+states\b|\b(each|every)\s+state\b|"
-    r"\b(all|across|pan|whole|entire)[\s-]+india\b|\ball\s+over\s+india\b|\bnation[\s-]?wide\b|"
-    r"\bacross\s+the\s+country\b"
-)
 
 _TEXT_TYPES = ("CHAR", "TEXT", "STRING", "VARCHAR")
 _CACHE_SECONDS = 600.0
@@ -105,12 +98,7 @@ def _vocabulary() -> Set[str]:
 
 
 def _is_known(word: str, vocab: Set[str]) -> bool:
-    return (
-        word in STOP_WORDS
-        or bool(_NUMBER.fullmatch(word))
-        or stem(word) in vocab
-        or bool(DOMAIN_SIGNAL.fullmatch(word))
-    )
+    return word in STOP_WORDS or bool(_NUMBER.fullmatch(word)) or stem(word) in vocab
 
 
 # ── Looking a word up in the data ────────────────────────────────────────────
@@ -191,17 +179,6 @@ def check_question_terms(question: str) -> Optional[Dict[str, Any]]:
     if not catalog.datasets:
         return None   # metadata DB unavailable: do not guess
     region = coverage_label()
-
-    if _MULTI_REGION.search(lower):
-        return {
-            "action": "refuse",
-            "terms": [],
-            "message": (
-                f"Sorry, I can't answer that. The SamarthX data here covers {region} only, so I can't give "
-                f"figures for other states or the whole country. Try asking about {region}, for example "
-                "\"How many schools are onboarded?\""
-            ),
-        }
 
     vocab = _vocabulary()
     unknown: List[str] = []

@@ -704,17 +704,25 @@ To ensure the AI Assistant shows `WS: Online` over HTTPS and returns accurate da
    WS_PORT=5001
    N8N_WEBHOOK_URL=http://127.0.0.1:5678/webhook/ai-chat
    OLLAMA_URL=http://127.0.0.1:11434
-   ENABLE_SLM_GUARDRAIL=false
+   SLM_GUARDRAIL_MODEL=gemma2:2b
+   SLM_GUARDRAIL_TIMEOUT=45
    ```
 
-2. **Install Node.js 20 LTS & n8n globally**:
+2. **Install Ollama and the guardrail model (required)**. The guardrail fails closed: without a reachable model every question is blocked with "The safety check is unavailable right now".
+   ```bash
+   curl -fsSL https://ollama.com/install.sh | sh     # also installs and starts the ollama systemd service
+   ollama pull gemma2:2b
+   curl -s http://127.0.0.1:11434/api/tags | grep gemma2   # confirm the model is installed
+   ```
+
+3. **Install Node.js 20 LTS & n8n globally**:
    ```bash
    curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -
    sudo apt install -y nodejs
    sudo npm install -g n8n
    ```
 
-3. **Deploy the three systemd units from `deploy/systemd/`**:
+4. **Deploy the three systemd units from `deploy/systemd/`**:
    ```bash
    sudo cp /opt/superset/deploy/systemd/*.service /etc/systemd/system/
    # Replace User=ubuntu / Group=ubuntu if running under another service user
@@ -722,20 +730,20 @@ To ensure the AI Assistant shows `WS: Online` over HTTPS and returns accurate da
    sudo systemctl enable --now samarthx-n8n samarthx-ws superset
    ```
 
-4. **Import and activate the n8n workflow**:
+5. **Import and activate the n8n workflow**:
    - Open n8n (`http://127.0.0.1:5678` via SSH tunnel `ssh -L 5678:127.0.0.1:5678 user@172.16.0.106`).
    - Import `/opt/superset/ai_integration/n8n_workflow.json`.
    - Set the LLM API key placeholder (`Bearer YOUR_GROQ_API_KEY`, or switch HTTP nodes to your configured Gemini/LLM endpoint) and verify the target model is active.
    - Configure the two PostgreSQL credential entries named **`SamarthX Data DB`** (`172.16.0.119:5432/employee_db`) and **`SamarthX Org DB`** (`172.16.0.119:5432/org_db`).
    - Toggle the workflow **Active** so `POST http://127.0.0.1:5678/webhook/ai-chat` responds live.
 
-5. **Sync templates on every pull/deploy**:
+6. **Sync templates on every pull/deploy**:
    ```bash
    cp /opt/superset/custom_templates/*.html /opt/superset/venv/lib/python3.10/site-packages/superset/templates/
    sudo systemctl restart samarthx-ws superset
    ```
 
-6. **Verify live connectivity**:
+7. **Verify live connectivity**:
    ```bash
    # Check analytics DB connectivity from 172.16.0.106 -> 172.16.0.119
    /opt/superset/venv/bin/python -c "from ai_integration.chart_engine import execute_dynamic_query; print(execute_dynamic_query('SELECT COUNT(*) FROM employee_profiles WHERE deleted_at IS NULL', 'employee_db'))"
@@ -842,11 +850,16 @@ AI_SERVICES_MANAGED_EXTERNALLY=true
 WS_PORT=5001
 N8N_WEBHOOK_URL=http://127.0.0.1:5678/webhook/ai-chat
 OLLAMA_URL=http://127.0.0.1:11434
-ENABLE_SLM_GUARDRAIL=false
+SLM_GUARDRAIL_MODEL=gemma2:2b
+SLM_GUARDRAIL_TIMEOUT=45
 EOF
 
 chmod 600 /opt/superset/.env
 mkdir -p /opt/superset/logs
+
+# Install Ollama and the guardrail model (required: the guardrail blocks every question without it)
+curl -fsSL https://ollama.com/install.sh | sh
+ollama pull gemma2:2b
 
 # Install Node.js 20 LTS & n8n
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -

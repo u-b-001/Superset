@@ -64,7 +64,8 @@ term_cases = [
     ("how many emloyees are in pune", "refuse"),
     ("how many employees in samarthx pune", "refuse"),
     ("how many teachers in maharashtra", "refuse"),
-    ("show teachers across all states", "refuse"),
+    # "across all states" names no place, so the data check leaves it to the guardrail model
+    ("show teachers across all states", None),
     # every word comes from the charts, datasets or their values -> answered as usual
     ("how many employees in goa", None),
     ("how many schools in goa", None),

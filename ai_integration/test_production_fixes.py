@@ -71,12 +71,16 @@ class ProductionFixesTestSuite(unittest.TestCase):
             with self.assertRaises(DatabaseQueryError):
                 dynamic_router.resolve_query("how many female teachers are there?")
 
-            res = query_pipeline.run_query_pipeline(
-                raw_question="how many female teachers are there?",
-                stats_state=query_pipeline.default_stats_state(),
-                ensure_n8n_fn=lambda *a, **kw: False,
-                n8n_max_attempts=1,
-            )
+            from ai_integration.guardrails import GuardrailResult
+
+            safe = GuardrailResult(True, "test", "safe", None, "stub", "model")
+            with patch.object(query_pipeline.guardrail, "evaluate", return_value=safe):
+                res = query_pipeline.run_query_pipeline(
+                    raw_question="how many female teachers are there?",
+                    stats_state=query_pipeline.default_stats_state(),
+                    ensure_n8n_fn=lambda *a, **kw: False,
+                    n8n_max_attempts=1,
+                )
             payload = res["payload"]
             self.assertTrue(payload.get("db_error"), f"Expected db_error=True, got {payload}")
             self.assertIn("unable to reach", payload["answer"].lower())
@@ -98,8 +102,11 @@ class ProductionFixesTestSuite(unittest.TestCase):
             "db": "PostgreSQL (employee_db)",
         }
         steps_seen = []
+        from ai_integration.guardrails import GuardrailResult
 
-        with patch.object(query_pipeline, "resolve_query", return_value=fake_aligned):
+        safe = GuardrailResult(True, "test", "safe", None, "stub", "model")
+        with patch.object(query_pipeline, "resolve_query", return_value=fake_aligned), \
+                patch.object(query_pipeline.guardrail, "evaluate", return_value=safe):
             res = query_pipeline.run_query_pipeline(
                 raw_question="how many st employees are there?",
                 stats_state=query_pipeline.default_stats_state(),

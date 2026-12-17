@@ -2076,7 +2076,9 @@
 
       const messages = document.getElementById('sx-ai-messages');
       if (messages) {
-        if (msg.guardrail_blocked) {
+        // Scope blocks (greeting, off topic, outside the data's region) are plain replies;
+        // only security blocks are shown as a security notice.
+        if (msg.guardrail_blocked && !msg.out_of_scope) {
           addMessage(`<strong>Security Notice</strong>: ${msg.answer}`, 'bot', {
             isBlocked: true,
             guardrail: msg.guardrail,
@@ -2347,7 +2349,7 @@
       logHistory.unshift(logItem);
     }
 
-    const isSafe = !resMsg.guardrail_blocked;
+    const isSafe = !resMsg.guardrail_blocked || Boolean(resMsg.out_of_scope);
     logItem.status = !isSafe ? 'blocked' : (resMsg.out_of_scope ? 'out_of_scope' : 'safe');
     logItem.is_safe = isSafe;
     logItem.current_step = 5;
@@ -2767,7 +2769,7 @@
           syncDashboardWithAIOutput(data.stats.last_query_metric, data.stats);
         }
 
-        if (data.guardrail_blocked) {
+        if (data.guardrail_blocked && !data.out_of_scope) {
           addMessage(`<strong>Security Notice</strong>: ${data.answer}`, 'bot', {
             isBlocked: true,
             guardrail: data.guardrail,
