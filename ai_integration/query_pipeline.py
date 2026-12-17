@@ -53,12 +53,13 @@ except ImportError:
         align_query_to_charts = None
 
 try:
-    from ai_integration.scope import check_scope  # type: ignore
+    from ai_integration.scope import check_region, check_scope  # type: ignore
 except ImportError:
     try:
-        from scope import check_scope  # type: ignore
+        from scope import check_region, check_scope  # type: ignore
     except ImportError:
         check_scope = None
+        check_region = None
 
 try:
     from ai_integration.service_manager import ensure_n8n_running, is_n8n_http_ready  # type: ignore
@@ -421,6 +422,37 @@ def _record_stats(stats_state: Dict[str, Any], extracted_metric: Dict[str, Any],
             stats_state["non_teaching_staff"] = val
 
 
+def _out_of_scope_result(
+    question: str,
+    reply: str,
+    guard_info: Dict[str, Any],
+    start_time: float,
+    intent_summary: str,
+) -> Dict[str, Any]:
+    """A polite refusal that queries nothing and is not broadcast to other windows."""
+    total_time = round((time.time() - start_time) * 1000, 1)
+    logger.info(f"[scope] {question!r} is out of scope; replied without querying ({total_time} ms)")
+    return {
+        "status_code": 200,
+        "should_broadcast": False,
+        "payload": {
+            "type": "chat_response",
+            "question": question,
+            "answer": reply,
+            "out_of_scope": True,
+            "sql": "",
+            "db": "Not queried",
+            "guardrail": guard_info,
+            "intent_meta": {
+                "intent_summary": intent_summary,
+                "target_category": "Out of scope",
+            },
+            "total_latency_ms": total_time,
+            "timestamp": time.time(),
+        },
+    }
+
+
 def run_query_pipeline(
     raw_question: str,
     history: Optional[List[Dict[str, Any]]] = None,
@@ -503,6 +535,15 @@ def run_query_pipeline(
         "guardrail": guard_info,
     })
 
+    # Region gate: the data is Goa-only, so a question about another state or city must
+    # be refused here. Otherwise the agents would answer it with the Goa figure.
+    region_reply = check_region(question) if check_region else None
+    if region_reply:
+        return _out_of_scope_result(
+            question, region_reply, guard_info, start_time,
+            "Outside Goa: SamarthX data covers Goa only.",
+        )
+
     # Step 2: Deterministic Subagent / Chart-Aligned SQL Resolution
     _emit_step(on_step, {
         "type": "step",
@@ -564,27 +605,10 @@ def run_query_pipeline(
     # Scope gate: reject greetings/off-topic queries without hitting n8n
     scope_reply = check_scope(question) if check_scope else None
     if scope_reply:
-        total_time = round((time.time() - start_time) * 1000, 1)
-        logger.info(f"[scope] {question!r} is out of scope; replied without querying ({total_time} ms)")
-        return {
-            "status_code": 200,
-            "should_broadcast": False,
-            "payload": {
-                "type": "chat_response",
-                "question": question,
-                "answer": scope_reply,
-                "out_of_scope": True,
-                "sql": "",
-                "db": "Not queried",
-                "guardrail": guard_info,
-                "intent_meta": {
-                    "intent_summary": "Outside the scope of SamarthX school and employee data.",
-                    "target_category": "Out of scope",
-                },
-                "total_latency_ms": total_time,
-                "timestamp": time.time(),
-            },
-        }
+        return _out_of_scope_result(
+            question, scope_reply, guard_info, start_time,
+            "Outside the scope of SamarthX school and employee data.",
+        )
 
     # Step 3: Ad-hoc Text-to-SQL via n8n
     _emit_step(on_step, {

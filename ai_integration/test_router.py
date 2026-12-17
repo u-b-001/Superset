@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from agents.date_parser import parse_temporal  # noqa: E402
 from dynamic_catalog import dynamic_catalog  # noqa: E402
 from dynamic_router import build_context, rank_agents, resolve_query  # noqa: E402
+from scope import check_region  # noqa: E402
 
 TODAY = date(2026, 11, 16)
 failures = 0
@@ -49,6 +50,30 @@ cases = [
 for q, want in cases:
     spec = parse_temporal(q, TODAY)
     check(q, (spec.mode, spec.start, spec.end) if spec else None, want)
+
+print("\nRegion gate (True = refused as outside Goa)")
+region_cases = [
+    ("how many employees in samarthx pune", True),
+    ("how many teachers in maharashtra", True),
+    ("how many schools in tamil nadu", True),
+    ("number of staff in new delhi", True),
+    ("teachers from jalgaon district", True),
+    ("how many teachers in india", True),
+    ("compare goa and karnataka schools", True),
+    ("show teachers across all states", True),
+    ("how many employees in goa", False),
+    ("how many teachers in goa, india", False),
+    ("how many schools in bardez taluka", False),
+    ("how many schools in north goa district", False),
+    ("how many teachers in panaji city", False),
+    ("how many schools in each district", False),
+    ("how many tamil medium schools", False),
+    ("how many punjabi teachers", False),
+    ("how many primary schools", False),
+    ("male female ratio of teachers", False),
+]
+for q, want in region_cases:
+    check(q, check_region(q) is not None, want)
 
 if not dynamic_catalog.refresh():
     print("\nSuperset metadata DB unreachable — skipping routing tests.")
