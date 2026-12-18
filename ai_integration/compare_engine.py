@@ -127,6 +127,7 @@ COMPARE_INTENT = re.compile(
     r"\b(ratio|ratios|raito|ratoi|rasio|retio|raio|proportion|vs|versus|compare|compared|comparison|split|breakdown|break\s*-?\s*up|"
     r"difference|distribution|share)\b"
 )
+COUNT_INTENT = re.compile(r"\b(how\s+many|number\s+of|count|total)\b")
 _INTENT_WORDS = ["ratio", "ratios", "proportion", "versus", "compare", "compared", "comparison",
                  "split", "breakdown", "breakup", "difference", "distribution"]
 
@@ -249,6 +250,26 @@ def resolve_comparison(question: str, resolve_single: Callable[[str], Optional[D
     noun = "schools" if dim.domain == "school" else "staff"
     scope_note = f" ({extra_text})" if extra_text else ""
     parts = [f"{lbl}: **{v:,}** ({v / total * 100:.1f}%)" for lbl, v in zip(labels, counts)]
+
+    # A plain count of several groups ("how many primary and secondary schools") asks for the
+    # combined number, not a ratio: the card shows the total and the answer lists each group.
+    if not _has_compare_intent(q) and COUNT_INTENT.search(q):
+        first = results[0][1]
+        return {
+            "title": first.get("title") or "Total",
+            "value": f"{total:,}",
+            "numeric_value": total,
+            "category": first.get("category") or dim.name,
+            "target_kpi": first.get("target_kpi") or f"{dim.name}_total",
+            "filter_tag": " + ".join(labels) + (f" ({extra_text.title()})" if extra_text else ""),
+            "matched_slices": {lbl: v for lbl, v in zip(labels, counts)},
+            "comparison": [{"label": lbl, "value": v, "pct": round(v / total * 100, 1)} for lbl, v in zip(labels, counts)],
+            "auth_text": (f"There are **{total:,}** {' and '.join(labels)} {noun}{scope_note} in Goa: "
+                          + "; ".join(parts) + "."),
+            "sql": "\n\n".join(f"-- {c.label}\n{(r.get('sql') or '').strip()}" for c, r in results),
+            "db": first.get("db"),
+            "slice_id": first.get("slice_id"),
+        }
 
     if len(results) == 2:
         a, b = labels

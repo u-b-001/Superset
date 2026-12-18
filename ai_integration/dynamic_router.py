@@ -25,11 +25,11 @@ except ImportError:
     from env_loader import DatabaseQueryError  # type: ignore
 
 try:
-    from ai_integration.agents import CatalogAgent, QueryContext, SchoolAgent, StaffAgent, TimelineAgent  # type: ignore
+    from ai_integration.agents import CatalogAgent, FilterAgent, QueryContext, RankingAgent, SchoolAgent, StaffAgent, TimelineAgent  # type: ignore
     from ai_integration.agents.base import BaseAgent  # type: ignore
     from ai_integration.chart_engine import normalize_query_text  # type: ignore
 except ImportError:
-    from agents import CatalogAgent, QueryContext, SchoolAgent, StaffAgent, TimelineAgent  # type: ignore
+    from agents import CatalogAgent, FilterAgent, QueryContext, RankingAgent, SchoolAgent, StaffAgent, TimelineAgent  # type: ignore
     from agents.base import BaseAgent  # type: ignore
     from chart_engine import normalize_query_text  # type: ignore
 
@@ -44,7 +44,7 @@ except ImportError:
 logger = logging.getLogger("samarthx.router")
 
 # Order breaks score ties.
-AGENTS: List[BaseAgent] = [TimelineAgent(), StaffAgent(), SchoolAgent(), CatalogAgent()]
+AGENTS: List[BaseAgent] = [TimelineAgent(), FilterAgent(), RankingAgent(), StaffAgent(), SchoolAgent(), CatalogAgent()]
 
 
 def build_context(question: str, raw_numeric: Optional[int] = None,
@@ -97,6 +97,13 @@ def _resolve_single(question: str, raw_numeric: Optional[int] = None,
     ranked = rank_agents(ctx)
     ranking = {a.name: round(s, 2) for a, s in ranked}
 
+    # The filter interpreter found a value in the question that no chart can apply (for
+    # example an instruction medium): an agent bound to chart dimensions would silently leave
+    # it out, so only agents that apply any column filter may answer; otherwise n8n does.
+    needs_sql = ctx.scratch.get("needs_sql")
+    if needs_sql:
+        ranked = [(a, s) for a, s in ranked if a.applies_column_filters]
+
     for agent, score in ranked:
         try:
             result = agent.handle(ctx)
@@ -112,7 +119,8 @@ def _resolve_single(question: str, raw_numeric: Optional[int] = None,
             return result
 
     if log_miss:
-        logger.info(f"[router] {question!r} -> no agent matched (scores {ranking}); falling back to n8n")
+        why = f"{needs_sql}" if needs_sql else f"no agent matched (scores {ranking})"
+        logger.info(f"[router] {question!r} -> {why}; falling back to n8n")
     return None
 
 

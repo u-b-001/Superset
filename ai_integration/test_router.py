@@ -17,6 +17,7 @@ from datetime import date
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from agents.date_parser import parse_temporal  # noqa: E402
+from agents.filter_agent import interpret  # noqa: E402
 from dynamic_catalog import dynamic_catalog  # noqa: E402
 from dynamic_router import build_context, rank_agents, resolve_query  # noqa: E402
 from term_check import _is_known, _vocabulary, check_question_terms, coverage_label  # noqa: E402
@@ -104,14 +105,95 @@ routes = [
     ("show the monthly onboarding trend", "timeline"),
     ("which day had the most onboardings", "timeline"),
     ("how many schools are onboarded", "school"),
-    ("how many aided schools", "school"),
-    ("which school type has the most schools", "school"),
-    ("how many female teachers", "staff"),
+    ("how many aided schools", "filter"),
+    ("how many government primary schools", "filter"),
+    ("which school type has the most schools", "ranking"),
+    ("which school type has most primary schools", "ranking"),
+    ("which gender has the most teachers", "ranking"),
+    ("how many female teachers", "filter"),
     ("teachers with more than 20 years experience", "staff"),
     ("how many regular teachers", "staff"),
 ]
 for q, want in routes:
     check(q, rank_agents(build_context(q, today=TODAY))[0][0].name, want)
+
+# ── Same question, different wording: the interpreter must find the same filters ──
+print("\nSame filters whatever the wording")
+wordings = [
+    ["how many government schools of primary type are there?", "how many government primary schools are there?",
+     "how many primary government schools", "how many govt primary schools",
+     "how many primary schools run by the government", "number of primary schools that are government schools"],
+    ["how many state govt managed primary schools", "how many primary schools managed by state government"],
+    ["how many government secondary schools", "how many secondary schools of government type"],
+    ["how many aided primary schools", "how many primary aided schools"],
+    ["how many female obc employees", "how many obc female employees", "how many employees are female and obc"],
+    ["how many male teaching staff", "how many teaching staff who are male"],
+]
+
+
+def filters_of(q):
+    i = interpret(build_context(q, today=TODAY).text)
+    return i.problem or sorted((m.dim.label, m.value) for m in i.matches)
+
+
+for group in wordings:
+    want = filters_of(group[0])
+    print(f"  {group[0]!r} -> {want}")
+    for q in group[1:]:
+        check(f"  same as above: {q!r}", filters_of(q), want)
+    if "--live" in sys.argv:
+        values = {q: (resolve_query(q, today=TODAY) or {}).get("value") for q in group}
+        check(f"  same answer for all {len(group)} wordings", len(set(values.values())), 1)
+
+# The most specific value wins, and "school"/"employee" alone is never a filter.
+check("state govt beats govt", filters_of("how many state govt managed primary schools"),
+      [("school_level", "Primary"), ("school_management_type", "State Govt")])
+check("non-teaching beats teaching", [v for _, v in filters_of("how many non teaching staff")], ["NON-TEACHING STAFF"])
+check("upper primary beats primary", [v for _, v in filters_of("how many upper primary schools")], ["Upper Primary"])
+# Words a single chart-aligned count cannot honour are left to other routes.
+check("filter on a value of another dataset declined",
+      "another dataset" in str(filters_of("how many teachers in aided schools")), True)
+r = resolve_query("how many english medium primary schools", today=TODAY)
+check("filter no chart can apply -> n8n (no chart answer)", r, None)
+
+# ── Rankings: the dimension comes from the "which …" phrase, filters from the interpreter ──
+print("\nRankings")
+from agents.filter_agent import RankingAgent  # noqa: E402
+ranker = RankingAgent()
+
+
+def ranking_of(q):
+    plan = ranker._make_plan(build_context(q, today=TODAY))
+    return plan and (plan["dim"].label, sorted(m.value for ms in plan["groups"].values() for m in ms),
+                     plan["descending"])
+
+
+rank_groups = [
+    ["which school type has most primary schools", "which type of school has the most primary schools",
+     "what school type has the highest number of primary schools", "most primary schools are of which school type"],
+    ["which management type has the most aided schools", "aided schools: which management type has the most"],
+]
+for group in rank_groups:
+    want = ranking_of(group[0])
+    print(f"  {group[0]!r} -> {want}")
+    for q in group[1:]:
+        check(f"  same as above: {q!r}", ranking_of(q), want)
+check("least -> ascending", ranking_of("which school type has the least primary schools"),
+      ("school_type", ["Primary"], False))
+check("day rankings stay with the timeline agent", ranking_of("which day had the most onboardings"), None)
+
+# "how many A and B" is a total with each part, not a ratio; comparison wording still gives a ratio.
+both = resolve_query("how many primary and secondary schools", today=TODAY) or {}
+check("how many A and B -> total, not a ratio", ":" in str(both.get("value")), False)
+check("how many A and B -> lists both parts", len(both.get("comparison") or []), 2)
+ratio = resolve_query("compare primary vs secondary schools", today=TODAY) or {}
+check("compare A vs B -> ratio", ":" in str(ratio.get("value")), True)
+if "--live" in sys.argv:
+    top = resolve_query("which school type has most primary schools", today=TODAY) or {}
+    gp = resolve_query("how many government primary schools", today=TODAY) or {}
+    check("top school type's count equals the filtered count", top.get("value"), gp.get("value"))
+    check("total equals the sum of the parts", both.get("numeric_value"),
+          sum(p["value"] for p in both.get("comparison") or []))
 
 # ── A chart that exists nowhere in the code: built from an existing chart's dataset ──
 template = next((s for s in ts if s["dataset"].get("columns")), None)

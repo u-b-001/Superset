@@ -131,6 +131,7 @@ class _Chart:
 class TimelineAgent(BaseAgent):
     name = "timeline"
     description = "Date-based questions on any time-series chart (discovered live from Superset)"
+    applies_column_filters = True
 
     # ── Routing ──────────────────────────────────────────────────────────────
     def _plan(self, ctx: QueryContext) -> Optional[Dict[str, Any]]:

@@ -28,6 +28,8 @@ class BaseAgent:
 
     name: str = "base"
     description: str = ""
+    # True if the agent filters on any column value the question names, not only chart dimensions.
+    applies_column_filters: bool = False
 
     def score(self, ctx: QueryContext) -> float:
         """Confidence in [0, 1] that this agent owns the question. 0 = not mine."""
