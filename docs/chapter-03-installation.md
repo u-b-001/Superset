@@ -11,7 +11,7 @@
 | Node.js | LTS | n8n |
 | Git | Latest | Source code |
 | Ollama with `gemma2:2b` | Latest | Guardrail semantic check (optional) |
-| Groq API key | n/a | Text-to-SQL fallback |
+| Ollama | Current | Guardrail and SQL models: `gemma2:2b`, `qwen2.5-coder:7b` |
 
 Obtain these from the project owner through a secure channel:
 
@@ -73,7 +73,7 @@ n8n import:workflow --input=ai_integration\n8n_workflow.json
 ollama pull gemma2:2b
 ```
 
-Then configure the n8n credentials and API key as described in [Chapter 9](chapter-09-n8n-workflow.md).
+Then create the n8n credentials and activate the workflow as described in [Chapter 9](chapter-09-n8n-workflow.md). No API key is needed: install Ollama and run `ollama pull gemma2:2b` and `ollama pull qwen2.5-coder:7b`.
 
 ## 3.7 Start the application
 

@@ -8,7 +8,7 @@ it is (``score``) and hands the question to the best one (``handle``).
 
 from dataclasses import dataclass, field
 from datetime import date
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
 
 @dataclass
@@ -21,6 +21,7 @@ class QueryContext:
     dashboard_context: Dict[str, Any] = field(default_factory=dict)
     today: date = field(default_factory=date.today)
     scratch: Dict[str, Any] = field(default_factory=dict)   # agents cache work between score() and handle()
+    history: List[Dict[str, Any]] = field(default_factory=list)
 
 
 class BaseAgent:

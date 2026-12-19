@@ -38,6 +38,14 @@ except ImportError:
     from dynamic_catalog import dynamic_catalog as catalog  # type: ignore
     from chart_engine import is_specific_or_adhoc_query  # type: ignore
 
+
+def _tl_schema_helpers():
+    try:
+        from ai_integration.schema_grounding import requests_entity_list, slice_covers_question  # type: ignore
+    except ImportError:
+        from schema_grounding import requests_entity_list, slice_covers_question  # type: ignore
+    return requests_entity_list, slice_covers_question
+
 try:
     from ai_integration.env_loader import DatabaseQueryError  # type: ignore
 except ImportError:
@@ -138,12 +146,18 @@ class TimelineAgent(BaseAgent):
         if "timeline" in ctx.scratch:
             return ctx.scratch["timeline"]
         plan = None
-        spec = parse_temporal(ctx.lower, ctx.today)
-        extreme = bool(_EXTREME.search(ctx.lower) and _UNIT_WORD.search(ctx.lower))
-        if spec or _TREND.search(ctx.lower) or extreme:
-            match = self._match_chart(ctx)
-            if match:
-                plan = {"slice": match[0], "score": match[1], "spec": spec, "extreme": extreme}
+        requests_entity_list, slice_covers_question = _tl_schema_helpers()
+        if not requests_entity_list(ctx.lower):
+            spec = parse_temporal(ctx.lower, ctx.today)
+            extreme = bool(_EXTREME.search(ctx.lower) and _UNIT_WORD.search(ctx.lower))
+            if spec or _TREND.search(ctx.lower) or extreme:
+                match = self._match_chart(ctx)
+                if match:
+                    s = match[0]
+                    _dim_conds, dim_labels = self._dimension_filters(ctx, s, spec)
+                    extra = stems_of(dim_labels + [w for w in ("first", "earliest", "latest", "recent", "trend", "timeline", "peak", "busiest") if w in ctx.lower])
+                    if slice_covers_question(ctx.text, s, extra_covered_stems=extra):
+                        plan = {"slice": s, "score": match[1], "spec": spec, "extreme": extreme}
         ctx.scratch["timeline"] = plan
         return plan
 

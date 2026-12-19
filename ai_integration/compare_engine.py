@@ -125,11 +125,14 @@ DIMENSIONS: List[Dimension] = [
 
 COMPARE_INTENT = re.compile(
     r"\b(ratio|ratios|raito|ratoi|rasio|retio|raio|proportion|vs|versus|compare|compared|comparison|split|breakdown|break\s*-?\s*up|"
-    r"difference|distribution|share)\b"
+    r"bifurcation|bifurcate|bifercation|bifercaion|categorization|segregation|wise|difference|distribution|share)\b"
+)
+RATIO_ONLY_INTENT = re.compile(
+    r"\b(ratio|ratios|raito|ratoi|rasio|retio|raio|proportion|vs|versus|compare|compared|comparison)\b"
 )
 COUNT_INTENT = re.compile(r"\b(how\s+many|number\s+of|count|total)\b")
 _INTENT_WORDS = ["ratio", "ratios", "proportion", "versus", "compare", "compared", "comparison",
-                 "split", "breakdown", "breakup", "difference", "distribution"]
+                 "split", "breakdown", "breakup", "bifurcation", "bifurcate", "difference", "distribution"]
 
 
 def _has_compare_intent(q: str) -> bool:
@@ -271,28 +274,27 @@ def resolve_comparison(question: str, resolve_single: Callable[[str], Optional[D
             "slice_id": first.get("slice_id"),
         }
 
-    if len(results) == 2:
+    first = results[0][1]
+    sql_parts = [f"-- {c.label}\n{(r.get('sql') or '').strip()}" for c, r in results]
+    wants_ratio = bool(RATIO_ONLY_INTENT.search(q))
+    if len(results) == 2 and wants_ratio:
         a, b = labels
         auth_text = (
-            f"The {a} to {b} ratio of {noun}{scope_note} in Goa is **{ratio_str}** "
+            f"The {a} to {b} ratio of {noun}{scope_note} is **{ratio_str}** "
             f"({counts[0]:,} {a} vs {counts[1]:,} {b}). "
             f"{a} make up {counts[0] / total * 100:.1f}% and {b} {counts[1] / total * 100:.1f}% of the {total:,} combined."
         )
-    else:
-        auth_text = (
-            f"Breakdown of {noun}{scope_note} in Goa by {dim.name.replace('_', ' ')}: " + "; ".join(parts) +
-            f". Ratio {' : '.join(labels)} = **{ratio_str}** (total {total:,})."
-        )
-
-    first = results[0][1]
-    sql_parts = [f"-- {c.label}\n{(r.get('sql') or '').strip()}" for c, r in results]
-    if len(results) == 2:
         # Two groups: the card shows the ratio, e.g. "Teaching : Non-Teaching Ratio  3.64 : 1".
         tag = " : ".join(labels) + " Ratio"
         card_value, card_numeric = ratio_str, (round(counts[0] / counts[1], 4) if counts[1] else 0)
     else:
-        # Three or more: a long ratio does not fit a card, so it shows the combined total;
-        # the per-group numbers are in the chat answer.
+        # Multi-group comparison or non-ratio bifurcation ("male and female bifurcation"):
+        # show every group's count and percentage share cleanly with combined total.
+        ratio_clause = f" Ratio {' : '.join(labels)} = **{ratio_str}**." if wants_ratio else ""
+        auth_text = (
+            f"Breakdown of {noun}{scope_note} by {dim.name.replace('_', ' ')}: " + "; ".join(parts) +
+            f" — Total: **{total:,}**.{ratio_clause}"
+        )
         tag = f"{dim.name.replace('_', ' ').title()} Breakdown"
         card_value, card_numeric = f"{total:,}", total
     if extra_text:

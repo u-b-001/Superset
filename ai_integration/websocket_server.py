@@ -334,6 +334,24 @@ async def main() -> None:
     if ensure_n8n_running and not managed_externally:
         asyncio.create_task(asyncio.to_thread(ensure_n8n_running, 30.0))
 
+    # Load the local SQL model and cache its schema prompt in the background so the first
+    # real question that needs SQL does not pay the 30s+ cold start.
+    if os.environ.get("SQL_BACKEND", "n8n").strip().lower() in ("local", "n8n"):
+        try:
+            from ai_integration import query_pipeline as _qp  # type: ignore
+        except ImportError:
+            import query_pipeline as _qp  # type: ignore
+
+        def _warm() -> None:
+            try:
+                ctx = _qp._build_n8n_schema_payload({})
+                secs = _qp.local_sql.warm_up(ctx, _qp.coverage_label())
+                logger.info(f"Local SQL model warm ({_qp.local_sql.MODEL}, {secs}s)")
+            except Exception as e:
+                logger.warning(f"Local SQL warm-up skipped: {e}")
+
+        asyncio.create_task(asyncio.to_thread(_warm))
+
     await asyncio.Future()
 
 

@@ -73,6 +73,30 @@ def execute_dynamic_query(sql: str, db: str = "employee_db", raise_on_error: boo
             except Exception:
                 pass
 
+def execute_readonly_with_columns(sql: str, db: str = "employee_db", timeout_ms: int = 20000) -> Tuple[List[Tuple], List[str]]:
+    """Run one SELECT in a READ ONLY transaction with a statement timeout; returns (rows, column names)."""
+    conn = None
+    try:
+        conn = psycopg2.connect(**DB_CONFIGS[db])
+        conn.set_session(readonly=True, autocommit=False)
+        cur = conn.cursor()
+        cur.execute(f"SET LOCAL statement_timeout = {int(timeout_ms)}")
+        cur.execute(sql)
+        rows = cur.fetchall()
+        cols = [d[0] for d in (cur.description or [])]
+        return rows, cols
+    except Exception as e:
+        logger.error(f"Error executing read-only query against {db}: {e}\nSQL: {sql}")
+        raise DatabaseQueryError(f"Database query failed on {db}: {e}") from e
+    finally:
+        if conn is not None:
+            try:
+                conn.rollback()
+                conn.close()
+            except Exception:
+                pass
+
+
 # Management Types Metadata (Patterns & Canonical Labels only - zero hardcoded counts)
 MANAGEMENT_TYPES = {
     "religious": {
@@ -207,7 +231,7 @@ def is_specific_or_adhoc_query(q: str) -> bool:
 
 
 def normalize_query_text(question: str) -> str:
-    """Fixes common user typos so every subagent sees the same canonical wording."""
+    """Fixes common user typos using catalog vocabulary + domain grammar."""
     q_norm = (question or "").strip()
     q_norm = re.sub(r'\bhow\s+man\b', 'how many', q_norm, flags=re.IGNORECASE)
     q_norm = re.sub(r'\b(schoolds|schoold|schoool|schoools|shcool|shcools|scool|scools)\b', 'schools', q_norm, flags=re.IGNORECASE)
@@ -219,6 +243,13 @@ def normalize_query_text(question: str) -> str:
     q_norm = re.sub(r'\b(instutition|instutute|instituion)\b', 'institution', q_norm, flags=re.IGNORECASE)
     q_norm = re.sub(r'\b(organisations|organizations|organisation|organization)\b', 'organisations', q_norm, flags=re.IGNORECASE)
     q_norm = re.sub(r'\b(onbaord(?:ed|ing)?|onbord(?:ed|ing)?|onborad(?:ed|ing)?|onborded|onbaorded)\b', 'onboarded', q_norm, flags=re.IGNORECASE)
+    q_norm = re.sub(r'\b(bifercation|bifercaion|byfercation|bifurctaion|bifuraction)\b', 'bifurcation', q_norm, flags=re.IGNORECASE)
+    q_norm = re.sub(r'\b(employes|emplyees|employess)\b', 'employees', q_norm, flags=re.IGNORECASE)
+    try:
+        from ai_integration.context_resolver import normalize_with_catalog  # type: ignore
+        q_norm = normalize_with_catalog(q_norm)
+    except Exception:
+        pass
     return q_norm
 
 
@@ -270,6 +301,44 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
     if is_specific_or_adhoc_query(q_lower):
         return None
 
+    try:
+        from ai_integration.schema_grounding import analyze_question_coverage, get_schema_index, requests_entity_list  # type: ignore
+        from ai_integration.agents.text_match import stems_of  # type: ignore
+    except ImportError:
+        try:
+            from schema_grounding import analyze_question_coverage, get_schema_index, requests_entity_list  # type: ignore
+            from agents.text_match import stems_of  # type: ignore
+        except ImportError:
+            analyze_question_coverage = None
+            get_schema_index = None
+            requests_entity_list = None
+            stems_of = None
+
+    if requests_entity_list and requests_entity_list(q_lower):
+        return None
+
+    if analyze_question_coverage and get_schema_index and stems_of:
+        cov = analyze_question_coverage(q_norm)
+        idx_cap = get_schema_index()
+        if cov.db_values_loaded:
+            if cov.residual_unknown:
+                return None
+            # Verify Routes 1-8 cover any schema constraints when only staff/school domains apply
+            if "catalog" not in domains:
+                supported = set()
+                for s_stems in idx_cap.slice_stems_by_id.values():
+                    supported |= s_stems
+                for table_meta in (MANAGEMENT_TYPES, SCHOOL_TYPES, EDUCATION_LEVELS):
+                    for entry in table_meta.values():
+                        supported |= stems_of([entry.get("canonical", ""), entry.get("display", "")])
+                if stems_of(["female"]) & supported:
+                    supported |= stems_of(["women", "woman"])
+                if stems_of(["male"]) & supported:
+                    supported |= stems_of(["men", "man"])
+                unhandled = cov.constraint_stems - supported - idx_cap.table_stems
+                if unhandled:
+                    return None
+
     # Gender Detection
     is_female = bool(re.search(r'\b(female|women|woman)\b', q_lower))
     is_male = bool(re.search(r'\b(male|men)\b', q_lower)) and not is_female
@@ -278,10 +347,12 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
     # answering with one gender's count.
     _fem_m = re.search(r'\b(female|females|women|woman)\b', q_lower)
     _male_m = re.search(r'\b(male|males|men|man)\b', q_lower)
-    is_gender_compare = bool(_fem_m and _male_m) or (
-        bool(re.search(r'\b(ratio|proportion|split|breakdown|vs|versus|compare|comparison)\b', q_lower))
-        and bool(_fem_m or _male_m or re.search(r'\b(gender|sex)\b', q_lower))
-    ) or bool(re.search(r'\b(gender|sex)\s+(ratio|split|breakdown|distribution)\b', q_lower))
+    is_gender_ratio = bool(re.search(r'\b(ratio|proportion|vs|versus|compare|comparison)\b', q_lower)) and bool(
+        _fem_m or _male_m or re.search(r'\b(gender|sex)\b', q_lower)
+    )
+    is_gender_compare = bool(_fem_m and _male_m) or is_gender_ratio or bool(
+        re.search(r'\b(gender|sex)[\s-]+(ratio|split|breakdown|distribution|bifurcation|wise)\b', q_lower)
+    ) or bool(re.search(r'\b(bifurcation|breakdown|split|distribution)\b', q_lower) and (_fem_m or _male_m or re.search(r'\b(gender|sex)\b', q_lower)))
     female_first = bool(_fem_m and (not _male_m or _fem_m.start() < _male_m.start()))
 
     # Social Category Detection
@@ -635,6 +706,36 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
                 first_name, first_val, second_name, second_val = "Female", female, "Male", male
             else:
                 first_name, first_val, second_name, second_val = "Male", male, "Female", female
+            if not is_gender_ratio and (male + female) > 0:
+                subset_total = (male + female) if (_fem_m and _male_m and not is_transgender) else gender_total
+                parts_list = [f"**Female**: **{female:,}** ({female / subset_total * 100:.1f}%)",
+                              f"**Male**: **{male:,}** ({male / subset_total * 100:.1f}%)"]
+                slices_map = {"Female": female, "Male": male}
+                comp_list = [
+                    {"label": "Female", "value": female, "pct": round(female / subset_total * 100, 1)},
+                    {"label": "Male", "value": male, "pct": round(male / subset_total * 100, 1)},
+                ]
+                if trans and not (_fem_m and _male_m and not is_transgender):
+                    parts_list.append(f"**Transgender**: **{trans:,}** ({trans / subset_total * 100:.1f}%)")
+                    slices_map["Transgender"] = trans
+                    comp_list.append({"label": "Transgender", "value": trans, "pct": round(trans / subset_total * 100, 1)})
+                auth_text = (
+                    f"Gender breakdown of staff (from the Gender Distribution chart): "
+                    + "; ".join(parts_list) + f" — Total: **{subset_total:,}**."
+                )
+                return {
+                    "title": title,
+                    "value": f"{subset_total:,}",
+                    "numeric_value": subset_total,
+                    "category": category,
+                    "target_kpi": target_kpi,
+                    "filter_tag": "Gender Breakdown",
+                    "matched_slices": slices_map,
+                    "comparison": comp_list,
+                    "auth_text": auth_text,
+                    "sql": sql.strip(),
+                    "slice_id": 6
+                }
             if first_val > 0 and second_val > 0:
                 # Scale so the smaller side is 1: "1 : 2.93" or "2.93 : 1".
                 if first_val <= second_val:
@@ -927,8 +1028,30 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
                 dyn_target_kpi = f"slice_{matched_slice['slice_id']}"
                 dyn_filter_tag = resolved_tag or matched_slice["slice_name"]
                 dyn_matched_slices = breakdown or {dyn_title: computed_val}
-                dyn_auth_text = f"According to verified records on the **{dyn_category}** dashboard, the current figure for **{dyn_filter_tag}** is **{computed_val:,}** (matching the {dyn_title} chart)."
-                return {
+                comparison_list = None
+                if breakdown and len(breakdown) >= 2 and resolved_tag == dyn_title:
+                    bd_total = sum(breakdown.values()) or computed_val or 1
+                    bd_parts = [
+                        f"**{k}**: **{v:,}** ({v / bd_total * 100:.1f}%)"
+                        for k, v in breakdown.items()
+                    ]
+                    comparison_list = [
+                        {"label": str(k), "value": v, "pct": round(v / bd_total * 100, 1)}
+                        for k, v in breakdown.items()
+                    ]
+                    dyn_filter_tag = f"{dyn_title} Breakdown"
+                    dyn_auth_text = (
+                        f"Breakdown for **{dyn_title}** on the **{dyn_category}** dashboard: "
+                        + "; ".join(bd_parts)
+                        + f" — Total: **{bd_total:,}**."
+                    )
+                    computed_val = bd_total
+                else:
+                    dyn_auth_text = (
+                        f"According to verified records on the **{dyn_category}** dashboard, "
+                        f"the current figure for **{dyn_filter_tag}** is **{computed_val:,}** (matching the {dyn_title} chart)."
+                    )
+                res_dict = {
                     "title": dyn_title,
                     "value": f"{computed_val:,}",
                     "numeric_value": computed_val,
@@ -941,6 +1064,9 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
                     "auth_text": dyn_auth_text,
                     "sql": f"-- Live dynamic query for slice {matched_slice['slice_id']}: {dyn_title}"
                 }
+                if comparison_list:
+                    res_dict["comparison"] = comparison_list
+                return res_dict
     except DatabaseQueryError:
         raise
     except Exception as d_err:

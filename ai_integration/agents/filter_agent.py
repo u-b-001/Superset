@@ -35,6 +35,7 @@ and the other agents (and n8n) answer as before. It declines when:
 """
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, FrozenSet, List, Optional, Set, Tuple
 
@@ -45,6 +46,14 @@ try:
     from ai_integration.dynamic_catalog import dynamic_catalog as catalog  # type: ignore
 except ImportError:
     from dynamic_catalog import dynamic_catalog as catalog  # type: ignore
+
+
+def _schema_helpers():
+    try:
+        from ai_integration.schema_grounding import get_schema_index, requests_entity_list, slice_covers_question  # type: ignore
+    except ImportError:
+        from schema_grounding import get_schema_index, requests_entity_list, slice_covers_question  # type: ignore
+    return get_schema_index, requests_entity_list, slice_covers_question
 
 logger = logging.getLogger("samarthx.filter_agent")
 
@@ -58,7 +67,8 @@ _COUNT_PHRASES = ("how many", "number of", "count of", "count the", "total")
 _NOT_A_COUNT = {
     "which", "each", "per", "most", "least", "highest", "lowest", "top", "bottom", "rank", "ranking",
     "percent", "percentage", "share", "ratio", "proportion", "average", "avg", "mean", "median",
-    "breakdown", "distribution", "split", "wise", "compare", "comparison", "versus", "vs", "list",
+    "breakdown", "breakup", "bifurcation", "bifurcate", "categorization", "segregation", "classification",
+    "distribution", "split", "wise", "compare", "comparison", "versus", "vs", "list",
     "trend", "growth", "change",
 }
 
@@ -186,16 +196,22 @@ def _build_index() -> _Index:
     raw_values: Dict[str, List[str]] = {}
     # Columns no chart shows (e.g. nature_of_appointment) are indexed too, without charts, so a
     # question naming one of their values is recognised and declined instead of half answered.
+    # Sensitive PII/audit columns are always excluded.
     for ds_id, ds in datasets.items():
+        sens = catalog.sensitive_columns(ds) if hasattr(catalog, "sensitive_columns") else set()
         shown = " ".join(d.expr.lower() for d in by_key.values() if d.dataset.get("id") == ds_id)
         for col, vals in catalog.categorical_values(ds).items():
-            if col.lower() in shown:
+            if col in sens or col.lower() in shown:
                 continue
             d = Dimension(_dim_key(ds_id, col), ds, catalog.column_expr(ds, col) or col, col)
             by_key[d.key] = d
             raw_values[d.key] = [str(v) for v in vals if v is not None]
 
-    for d in by_key.values():
+    for d in list(by_key.values()):
+        sens = catalog.sensitive_columns(d.dataset) if hasattr(catalog, "sensitive_columns") else set()
+        if d.label in sens:
+            by_key.pop(d.key, None)
+            continue
         if d.key not in raw_values:
             rows = catalog.run_sql(
                 d.dataset,
@@ -409,7 +425,8 @@ class FilterAgent(BaseAgent):
         return ctx.scratch["filter"]
 
     def _make_plan(self, ctx: QueryContext) -> Optional[Dict[str, Any]]:
-        if not _is_count_question(ctx.lower):
+        get_schema_index, requests_entity_list, slice_covers_question = _schema_helpers()
+        if requests_entity_list(ctx.lower) or not _is_count_question(ctx.lower):
             return None
         try:
             intent = interpret(ctx.text)
@@ -426,6 +443,17 @@ class FilterAgent(BaseAgent):
         charts = _choose_charts([ms[0].dim for ms in groups.values()], _active_dashboard_id(ctx))
         if not charts:
             logger.info(f"[filter] declined {ctx.raw!r}: no chart or same-metric charts show the filters")
+            return None
+        idx_cap = get_schema_index()
+        combined_stems: Set[str] = set()
+        for ch in charts:
+            sid = ch.get("slice_id")
+            if sid is not None:
+                combined_stems |= idx_cap.slice_stems_by_id.get(int(sid), set())
+        for ms in groups.values():
+            combined_stems |= stems_of([ms[0].dim.label] + [m.value for m in ms])
+        if not slice_covers_question(ctx.text, charts[0], extra_covered_stems=combined_stems):
+            ctx.scratch["needs_sql"] = "question contains additional constraints not covered by chart"
             return None
         return {"charts": charts, "groups": groups}
 
@@ -544,6 +572,9 @@ class RankingAgent(BaseAgent):
         return ctx.scratch["ranking"]
 
     def _make_plan(self, ctx: QueryContext) -> Optional[Dict[str, Any]]:
+        get_schema_index, requests_entity_list, slice_covers_question = _schema_helpers()
+        if requests_entity_list(ctx.lower):
+            return None
         toks = {w for w, _, _ in words(ctx.lower)}
         most, least = bool(toks & _MOST), bool(toks & _LEAST)
         if most == least:
@@ -591,6 +622,17 @@ class RankingAgent(BaseAgent):
         charts = _choose_charts([dim] + [ms[0].dim for ms in groups.values()], _active_dashboard_id(ctx))
         if not charts:
             logger.info(f"[ranking] declined {ctx.raw!r}: no chart shows {dim.label} with the filters")
+            return None
+        idx_cap = get_schema_index()
+        combined_stems: Set[str] = stems_of([dim.label])
+        for ch in charts:
+            sid = ch.get("slice_id")
+            if sid is not None:
+                combined_stems |= idx_cap.slice_stems_by_id.get(int(sid), set())
+        for ms in groups.values():
+            combined_stems |= stems_of([ms[0].dim.label] + [m.value for m in ms])
+        if not slice_covers_question(ctx.text, charts[0], extra_covered_stems=combined_stems):
+            ctx.scratch["needs_sql"] = "question contains additional constraints not covered by chart"
             return None
         return {"dim": dim, "groups": groups, "charts": charts, "descending": most}
 
@@ -646,4 +688,246 @@ class RankingAgent(BaseAgent):
             "dashboard_id": chart.get("dashboard_id"),
             "db": catalog.db_label_for(ds),
             "intent_summary": f"{dim.label.replace('_', ' ').title()} with the {word} {subject}{scope}.",
+        }
+
+
+# ── Breakdown agent: "<dimension>-wise / bifurcation / distribution / comparison" ─
+
+_BREAKDOWN_WORDS = {
+    "breakdown", "breakup", "bifurcation", "bifurcate", "bifurcations", "distribution",
+    "split", "wise", "share", "proportion", "categorization", "segregation", "classification",
+}
+_RATIO_WORDS = {"ratio", "ratios", "vs", "versus", "compare", "compared", "comparison"}
+_EXCLUDE_RANKING = {"most", "least", "highest", "lowest", "maximum", "minimum", "top", "bottom"}
+
+
+def _fmt_ratio_values(values: List[int]) -> str:
+    positives = [v for v in values if v > 0]
+    if len(positives) < 2:
+        return "N/A"
+    smallest = min(positives)
+    return " : ".join(f"{round(v / smallest, 2 if len(values) == 2 else 1):g}" for v in values)
+
+
+class BreakdownAgent(BaseAgent):
+    name = "breakdown"
+    description = "Categorical breakdowns, bifurcations, distributions, and ratios for any charted Superset dimension"
+
+    def _plan(self, ctx: QueryContext) -> Optional[Dict[str, Any]]:
+        if "breakdown" not in ctx.scratch:
+            ctx.scratch["breakdown"] = self._make_plan(ctx)
+        return ctx.scratch["breakdown"]
+
+    @staticmethod
+    def _pick_named_dimension(
+        ctx: QueryContext,
+        idx: _Index,
+        exclude_keys: Set[str],
+        prefer_ds_id: Any = None,
+    ) -> Optional[Dimension]:
+        """Find the charted dimension named in the question (e.g. 'gender wise' -> gender)."""
+        q_stems = content_stems(ctx.text)
+        active = _active_dashboard_id(ctx)
+        subjects = idx.record_subjects
+        scored = []
+        for d in idx.dims:
+            if not d.charts or d.key in exclude_keys:
+                continue
+            ds_id = d.dataset.get("id")
+            if prefer_ds_id is not None and ds_id != prefer_ds_id:
+                continue
+            dim_stems = stems_of([d.label])
+            own = dim_stems - subjects
+            chart_stems = stems_of([c.get("slice_name") for c in d.charts]) - subjects
+            own_hit = len(own & q_stems) if own else 0
+            dim_hit = len(dim_stems & q_stems)
+            chart_hit = len(chart_stems & q_stems)
+            if not own_hit and not chart_hit:
+                continue
+            ds_affinity = len(q_stems & (idx.structure.get(ds_id, set()) | idx.subject.get(ds_id, set())))
+            active_boost = 1 if active and any(c.get("dashboard_id") == active for c in d.charts) else 0
+            scored.append(((own_hit, dim_hit, chart_hit, ds_affinity, active_boost), d))
+        if not scored:
+            return None
+        scored.sort(key=lambda item: item[0], reverse=True)
+        return scored[0][1]
+
+    def _make_plan(self, ctx: QueryContext) -> Optional[Dict[str, Any]]:
+        get_schema_index, requests_entity_list, slice_covers_question = _schema_helpers()
+        if requests_entity_list(ctx.lower):
+            return None
+        toks = {w for w, _, _ in words(ctx.lower)}
+        if toks & _EXCLUDE_RANKING:
+            return None
+        # Leave explicit time-series trends ("monthly onboarding trend") to TimelineAgent
+        if any(w in toks for w in ("monthly", "daily", "weekly", "yearly", "annually", "timeline", "trend")):
+            return None
+
+        has_breakdown_word = bool(toks & _BREAKDOWN_WORDS) or bool(re.search(r"\bby\s+[a-z]+", ctx.lower))
+        has_ratio_word = bool(toks & _RATIO_WORDS)
+
+        catalog.refresh()
+        idx = _build_index()
+
+        try:
+            intent = interpret(ctx.text)
+        except Exception as e:
+            logger.warning(f"[breakdown] interpreter failed: {e}")
+            return None
+
+        if intent.problem:
+            return None
+
+        groups = intent.by_dimension()
+        dim: Optional[Dimension] = None
+        subset_values: Optional[List[str]] = None
+        filter_groups: Dict[str, List[Match]] = {}
+
+        # Case A: Two or more values of one charted dimension named ("male and female bifurcation",
+        # "compare primary vs secondary schools", "SC ST OBC breakdown")
+        multi_dims = [ms for ms in groups.values() if len({m.value for m in ms}) >= 2 and ms[0].dim.charts]
+        if len(multi_dims) == 1 and (has_breakdown_word or has_ratio_word or not _is_count_question(ctx.lower)):
+            target_ms = multi_dims[0]
+            dim = target_ms[0].dim
+            subset_values = sorted({m.value for m in target_ms})
+            filter_groups = {k: ms for k, ms in groups.items() if k != dim.key}
+        elif has_breakdown_word or has_ratio_word:
+            # Case B: Dimension explicitly named ("gender wise bifurcation", "management wise breakdown of primary schools")
+            dim = self._pick_named_dimension(
+                ctx,
+                idx,
+                exclude_keys=set(groups.keys()),
+                prefer_ds_id=intent.dataset_id,
+            )
+            if not dim:
+                return None
+            filter_groups = groups
+        else:
+            return None
+
+        if not _uncharted_ok(ctx, filter_groups, self.name):
+            return None
+
+        charts = _choose_charts([dim] + [ms[0].dim for ms in filter_groups.values()], _active_dashboard_id(ctx))
+        if not charts:
+            return None
+
+        idx_cap = get_schema_index()
+        combined_stems: Set[str] = stems_of([dim.label]) | stems_of(subset_values or [])
+        for ch in charts:
+            sid = ch.get("slice_id")
+            if sid is not None:
+                combined_stems |= idx_cap.slice_stems_by_id.get(int(sid), set())
+        for ms in filter_groups.values():
+            combined_stems |= stems_of([ms[0].dim.label] + [m.value for m in ms])
+        if not slice_covers_question(ctx.text, charts[0], extra_covered_stems=combined_stems):
+            ctx.scratch["needs_sql"] = "question contains additional constraints not covered by chart"
+            return None
+
+        return {
+            "dim": dim,
+            "groups": filter_groups,
+            "subset_values": subset_values,
+            "charts": charts,
+            "is_ratio": has_ratio_word and not has_breakdown_word,
+        }
+
+    def score(self, ctx: QueryContext) -> float:
+        return 0.85 if self._plan(ctx) else 0.0
+
+    def handle(self, ctx: QueryContext) -> Optional[Dict[str, Any]]:
+        plan = self._plan(ctx)
+        if not plan:
+            return None
+
+        dim: Dimension = plan["dim"]
+        groups: Dict[str, List[Match]] = plan["groups"]
+        subset_values: Optional[List[str]] = plan["subset_values"]
+        charts: List[Dict[str, Any]] = plan["charts"]
+        is_ratio: bool = plan["is_ratio"]
+
+        chart = next((c for c in charts if dim.key in _chart_dims(c)), charts[0])
+        ds = chart.get("dataset") or {}
+        metric, _, _ = catalog.metric_sql(chart)
+        base = list(dict.fromkeys(c for ch in charts for c in catalog.where_conditions(ch)))
+        picked, tag_parts, labels = _value_conditions(groups)
+
+        conds = base + picked + [f"{dim.expr} IS NOT NULL"]
+        if subset_values:
+            lits = ", ".join(catalog.sql_literal(v) for v in subset_values)
+            conds.append(f"CAST({dim.expr} AS TEXT) IN ({lits})")
+
+        sql = " ".join(
+            f"SELECT TRIM(CAST({dim.expr} AS TEXT)), {metric} FROM {catalog.from_clause(ds)}"
+            f"{_where(conds)} GROUP BY 1 ORDER BY 2 DESC LIMIT 50;".split()
+        )
+        rows = catalog.run_sql(ds, sql, raise_on_error=True) or []
+        parts: List[Tuple[str, int]] = []
+        for g, v in rows:
+            g_str = str(g).strip() if g is not None else ""
+            if g_str:
+                parts.append((g_str, int(v or 0)))
+
+        if not parts:
+            return None
+
+        total = sum(v for _, v in parts)
+        if total == 0:
+            return None
+
+        subject = (ds.get("table_name") or "records").replace("_", " ")
+        dim_pretty = dim.label.replace("_", " ").strip()
+        scope = f" with {' and '.join(labels)}" if labels else ""
+        if subset_values and len(subset_values) <= 4:
+            scope += f" ({' / '.join(v.strip().title() if v.isupper() and len(v) > 3 else v.strip() for v in subset_values)})"
+
+        name, source = _source(charts)
+        formatted_items = [
+            f"**{g}**: **{v:,}** ({v / total * 100:.1f}%)" for g, v in parts
+        ]
+        comparison_list = [
+            {"label": g, "value": v, "pct": round(v / total * 100, 1)} for g, v in parts
+        ]
+        matched_slices = {g: v for g, v in parts}
+
+        if is_ratio and len(parts) == 2:
+            ratio_str = _fmt_ratio_values([parts[0][1], parts[1][1]])
+            a_lbl, a_val = parts[0]
+            b_lbl, b_val = parts[1]
+            auth_text = (
+                f"The **{a_lbl}** to **{b_lbl}** ratio of {subject}{scope} is **{ratio_str}** "
+                f"({a_val:,} {a_lbl} vs {b_val:,} {b_lbl}; total **{total:,}**, from {source})."
+            )
+            value_str = ratio_str
+            numeric_val: Any = round(a_val / b_val, 4) if b_val else 0
+            filter_tag = f"{a_lbl} : {b_lbl} Ratio"
+        else:
+            ratio_suffix = ""
+            if is_ratio and len(parts) > 2:
+                ratio_suffix = f" Ratio = **{_fmt_ratio_values([v for _, v in parts])}**."
+            auth_text = (
+                f"Breakdown of {subject}{scope} by {dim_pretty} (from {source}): "
+                + "; ".join(formatted_items)
+                + f" — Total: **{total:,}**.{ratio_suffix}"
+            )
+            value_str = f"{total:,}"
+            numeric_val = total
+            filter_tag = f"{dim_pretty.title()} Breakdown" + (f" ({' - '.join(tag_parts)})" if tag_parts else "")
+
+        logger.info(f"[breakdown] {ctx.raw!r} -> {dim.label} on {name!r} ({len(parts)} groups, total={total})")
+        return {
+            "title": name,
+            "value": value_str,
+            "numeric_value": numeric_val,
+            "category": name,
+            "target_kpi": f"slice_{chart.get('slice_id')}",
+            "filter_tag": filter_tag,
+            "matched_slices": matched_slices,
+            "comparison": comparison_list,
+            "auth_text": auth_text,
+            "sql": sql,
+            "slice_id": chart.get("slice_id"),
+            "dashboard_id": chart.get("dashboard_id"),
+            "db": catalog.db_label_for(ds),
+            "intent_summary": f"Breakdown of {subject}{scope} by {dim_pretty}.",
         }

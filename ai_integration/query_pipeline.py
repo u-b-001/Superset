@@ -62,7 +62,109 @@ except ImportError:
         ensure_n8n_running = None
         is_n8n_http_ready = None
 
+try:
+    from ai_integration.dynamic_catalog import dynamic_catalog as catalog  # type: ignore
+except ImportError:
+    try:
+        from dynamic_catalog import dynamic_catalog as catalog  # type: ignore
+    except ImportError:
+        catalog = None
+
+try:
+    from ai_integration.term_check import coverage_label  # type: ignore
+except ImportError:
+    try:
+        from term_check import coverage_label  # type: ignore
+    except ImportError:
+        def coverage_label() -> str:
+            return "this deployment"
+
+try:
+    from ai_integration.context_resolver import resolve_followup_question  # type: ignore
+except ImportError:
+    try:
+        from context_resolver import resolve_followup_question  # type: ignore
+    except ImportError:
+        resolve_followup_question = None
+
+try:
+    from ai_integration.schema_grounding import format_capabilities_summary  # type: ignore
+except ImportError:
+    try:
+        from schema_grounding import format_capabilities_summary  # type: ignore
+    except ImportError:
+        def format_capabilities_summary(missing_terms: Optional[List[str]] = None) -> str:
+            return "Sorry, I can't answer that because those fields are not available in these dashboard datasets."
+
+try:
+    from ai_integration.question_intent import (  # type: ignore
+        analyze_intent, assess as assess_intent, unverified_message, verify_sql_matches_intent,
+    )
+except ImportError:
+    from question_intent import (  # type: ignore
+        analyze_intent, assess as assess_intent, unverified_message, verify_sql_matches_intent,
+    )
+
+try:
+    from ai_integration import local_sql  # type: ignore
+    from ai_integration.chart_engine import execute_readonly_with_columns  # type: ignore
+except ImportError:
+    import local_sql  # type: ignore
+    from chart_engine import execute_readonly_with_columns  # type: ignore
+
 logger = logging.getLogger("samarthx.query_pipeline")
+
+# "n8n" (default): the n8n workflow runs the local model + Postgres, direct local path as fallback; "local"; "n8n_only".
+SQL_BACKEND = os.environ.get("SQL_BACKEND", "n8n").strip().lower()
+
+_READONLY_SQL_FORBIDDEN_RE = re.compile(
+    r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|EXECUTE|COPY)\b"
+    r"|\b(INFORMATION_SCHEMA|PG_CATALOG|PG_SHADOW|PG_AUTHID)\b"
+    r"|--|/\*",
+    re.IGNORECASE,
+)
+
+
+def validate_generated_sql(
+    sql: str,
+    blocked_columns: Optional[List[str]] = None,
+    table_dbs: Optional[Dict[str, str]] = None,
+) -> Tuple[bool, str]:
+    """Ensure SQL returned by external Text-to-SQL is strictly single-statement read-only, non-PII, and single-DB."""
+    raw = (sql or "").strip()
+    if not raw or raw.startswith("-- Live dynamic query"):
+        return True, ""
+    stripped = raw.rstrip(";").strip()
+    if ";" in stripped:
+        return False, "Multiple SQL statements are not allowed."
+    if not re.match(r"^(?:SELECT|WITH)\b", stripped, re.IGNORECASE):
+        return False, "Only SELECT / WITH read-only SQL queries are permitted."
+    m = _READONLY_SQL_FORBIDDEN_RE.search(stripped)
+    if m:
+        return False, f"Forbidden SQL operation or system catalog reference: {m.group(0)}"
+    if blocked_columns:
+        for col in blocked_columns:
+            c_clean = str(col).strip()
+            if c_clean and re.search(rf"\b{re.escape(c_clean)}\b", stripped, re.IGNORECASE):
+                return False, f"Query references restricted sensitive column: {c_clean}"
+    if table_dbs:
+        used_dbs: Dict[str, str] = {}
+        for tbl in re.findall(r"\b(?:FROM|JOIN)\s+(?:\"?[\w]+\"?\.)?\"?([A-Za-z_]\w*)\"?", stripped, re.IGNORECASE):
+            key = tbl.lower()
+            if key in table_dbs:
+                used_dbs[key] = table_dbs[key]
+        unique_dbs = sorted(set(used_dbs.values()))
+        if len(unique_dbs) > 1:
+            by_db = "; ".join(
+                f"{db}: {', '.join(sorted(k for k, v in used_dbs.items() if v == db))}"
+                for db in unique_dbs
+            )
+            return (
+                False,
+                f"Cross-database JOIN is not allowed ({by_db}). "
+                "Do NOT JOIN across databases; rewrite the query against ONE table from ONE database using a column listed on that table.",
+            )
+    return True, ""
 
 ORG_DB_CATEGORIES = frozenset({
     "School Type",
@@ -248,7 +350,7 @@ def generate_human_readable_intent(
     extracted_metric: Dict[str, Any],
     guard_info: Dict[str, Any],
 ) -> Dict[str, Any]:
-    """Translate query and extracted metric metadata into a clear intent summary."""
+    """Translate query and extracted metric metadata into a clear dynamic intent summary."""
     if extracted_metric and extracted_metric.get("intent_summary"):
         return {
             "intent_summary": extracted_metric["intent_summary"],
@@ -256,30 +358,15 @@ def generate_human_readable_intent(
             "target_kpi": extracted_metric.get("target_kpi", "kpi_metric"),
         }
 
-    q_lower = question.lower()
-    category = extracted_metric.get("category", "General Demographic")
-    target_kpi = extracted_metric.get("title", "Workforce Metric")
-    intent_summary = f"Inquiry for {category.lower()} across Goa education system."
+    region = coverage_label()
+    category = str(extracted_metric.get("category") or "Dashboard Inquiry")
+    target_kpi = str(extracted_metric.get("title") or "Dashboard Metric")
+    filter_tag = str(extracted_metric.get("filter_tag") or "").strip()
 
-    if "female" in q_lower and "regular" in q_lower:
-        intent_summary = "Demographic count of female regular teaching staff across all Goa schools."
-    elif "male" in q_lower and "regular" in q_lower:
-        intent_summary = "Demographic count of male regular teaching staff across all Goa schools."
-    elif "non-regular" in q_lower or "contract" in q_lower:
-        intent_summary = "Count of contract, temporary, and non-regular teachers."
-    elif "regular" in q_lower and ("teacher" in q_lower or "staff" in q_lower):
-        intent_summary = "Total count of permanent and regular teaching personnel."
-    elif "teaching" in q_lower and "non-teaching" not in q_lower:
-        intent_summary = "Count of active teaching faculty in Goa institutions."
-    elif "non-teaching" in q_lower or "non teaching" in q_lower:
-        intent_summary = "Count of administrative and non-teaching support employees."
-    elif "school" in q_lower:
-        if "govt" in q_lower or "government" in q_lower:
-            intent_summary = "Demographic count of Government-operated schools in Goa."
-        else:
-            intent_summary = "Total institutional count of schools across Goa state."
-    elif "employee" in q_lower or "staff" in q_lower:
-        intent_summary = "Total workforce count across Goa Education Department."
+    if filter_tag and filter_tag.lower() != target_kpi.lower():
+        intent_summary = f"Inquiry for {filter_tag} ({target_kpi}) across {region} records."
+    else:
+        intent_summary = f"Inquiry for {target_kpi} ({category}) across {region} records."
 
     return {
         "intent_summary": intent_summary,
@@ -305,8 +392,7 @@ def format_authentic_response(
             "",
             clean_ans,
             flags=re.IGNORECASE,
-        )
-        clean_ans = re.sub(r"(?:\r?\n)+\s*[•\-\*]\s*.*", "", clean_ans, flags=re.DOTALL).strip()
+        ).strip()
         if clean_ans:
             return clean_ans
 
@@ -314,24 +400,49 @@ def format_authentic_response(
     if val and val != "Verified":
         return f"There are **{val}** records matching this inquiry in the database."
 
-    return "No records were found matching your inquiry."
+    return unverified_message("the query service returned no answer text")
+
+
+def _build_n8n_schema_payload(dashboard_context: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Assemble live non-PII database schema & chart filter context from Superset catalog."""
+    if not catalog or not hasattr(catalog, "build_text_to_sql_context"):
+        return {}
+    try:
+        active_id = None
+        if isinstance(dashboard_context, dict):
+            raw_id = dashboard_context.get("dashboard_id")
+            try:
+                active_id = int(raw_id) if raw_id is not None else None
+            except (TypeError, ValueError):
+                active_id = None
+        return catalog.build_text_to_sql_context(active_dashboard_id=active_id)
+    except Exception as ex:
+        logger.debug(f"Could not attach dynamic schema_context for n8n: {ex}")
+        return {}
 
 
 def call_n8n_with_retry(
     question: str,
     history: List[Dict[str, Any]],
     dashboard_context: Dict[str, Any],
+    intent: Optional[Dict[str, Any]] = None,
+    extra_payload: Optional[Dict[str, Any]] = None,
     on_step: Optional[StepCallback] = None,
     ensure_n8n_fn: Optional[Callable[..., Any]] = None,
     max_attempts: int = 3,
     retry_delay: float = 2.0,
 ) -> Tuple[int, str]:
-    """POST the query payload to n8n with test-webhook fallback and bounded retries."""
+    """POST the query payload + live Superset schema metadata to n8n with bounded retries."""
     n8n_url = get_n8n_webhook_url()
+    schema_context = _build_n8n_schema_payload(dashboard_context)
     req_data = json.dumps({
         "question": question,
         "history": history,
         "dashboard_context": dashboard_context,
+        "coverage_region": coverage_label(),
+        "schema_context": schema_context,
+        "intent": intent or {},
+        **(extra_payload or {}),
     }).encode("utf-8")
 
     last_error = ""
@@ -404,6 +515,67 @@ def call_n8n_with_retry(
     return (-1, last_error)
 
 
+def call_sql_backend(
+    question: str,
+    history: List[Dict[str, Any]],
+    dashboard_context: Dict[str, Any],
+    intent: Optional[Dict[str, Any]],
+    question_intent: Any,
+    on_step: Optional[StepCallback],
+    ensure_n8n_fn: Optional[Callable[..., Any]],
+    max_attempts: int,
+) -> Tuple[int, str]:
+    """(status, json text) in the n8n response shape.
+
+    SQL_BACKEND=n8n (default): the n8n workflow (local Ollama model, validation, execution, formatting) runs the
+        question; if n8n is down or empty, the direct local path below answers instead.
+    SQL_BACKEND=local: the direct local path first, n8n as the fallback.
+    SQL_BACKEND=n8n_only: n8n only (no fallback)."""
+    schema_ctx = _build_n8n_schema_payload(dashboard_context)
+    blocked: List[str] = [str(c) for c in schema_ctx.get("blocked_columns") or []]
+    table_dbs: Dict[str, str] = {
+        str(ds.get("table_name") or "").strip().lower(): str(ds.get("db") or "")
+        for ds in (schema_ctx.get("datasets") or [])
+        if ds.get("table_name") and ds.get("db")
+    }
+    validate = lambda q: validate_generated_sql(q, blocked_columns=blocked, table_dbs=table_dbs)
+    verify = lambda q: verify_sql_matches_intent(question_intent, q)
+
+    def via_n8n() -> Tuple[int, str]:
+        return local_sql.answer_via_n8n(
+            question, history, schema_ctx, coverage_label(), intent,
+            post_fn=lambda extra: call_n8n_with_retry(
+                question=question, history=history, dashboard_context=dashboard_context, intent=intent,
+                extra_payload=extra, on_step=on_step, ensure_n8n_fn=ensure_n8n_fn, max_attempts=max_attempts),
+            validate_fn=validate, verify_fn=verify,
+        )
+
+    def direct_local() -> Optional[Tuple[int, str]]:
+        try:
+            out = local_sql.answer_with_local_sql(
+                question, history, schema_ctx, coverage_label(), intent,
+                validate_fn=validate, verify_fn=verify,
+                run_fn=lambda q, db: execute_readonly_with_columns(q, db),
+            )
+            return (200, json.dumps(out, default=str))
+        except local_sql.LocalSQLUnavailable as ex:
+            logger.warning(f"Local SQL model unavailable ({ex})")
+        except DatabaseQueryError as ex:
+            return (200, json.dumps({"answer": "", "sql": "", "db_error": str(ex)}))
+        return None
+
+    if SQL_BACKEND == "local":
+        got = direct_local()
+        return got if got is not None else via_n8n()
+
+    status, text = via_n8n()
+    if status == 200 or SQL_BACKEND == "n8n_only":
+        return status, text
+    logger.warning(f"n8n SQL path unavailable (status {status}: {str(text)[:120]}); using the direct local model")
+    got = direct_local()
+    return got if got is not None else (status, text)
+
+
 def _record_stats(stats_state: Dict[str, Any], extracted_metric: Dict[str, Any], total_time: float) -> None:
     stats_state["last_query_metric"] = extracted_metric
     stats_state["last_latency_ms"] = total_time
@@ -418,6 +590,26 @@ def _record_stats(stats_state: Dict[str, Any], extracted_metric: Dict[str, Any],
             stats_state["total_schools"] = val
         elif kpi == "non_teaching_staff":
             stats_state["non_teaching_staff"] = val
+
+
+def _db_error_result(question: str, guard_info: Dict[str, Any], total_time: float) -> Dict[str, Any]:
+    return {
+        "status_code": 200,
+        "should_broadcast": False,
+        "payload": {
+            "type": "chat_response",
+            "question": question,
+            "answer": (
+                "Unable to reach the SamarthX live PostgreSQL database right now, "
+                "so I cannot verify the count. Please check database connectivity "
+                "and n8n service status on the server."
+            ),
+            "db_error": True,
+            "guardrail": guard_info,
+            "total_latency_ms": total_time,
+            "timestamp": time.time(),
+        },
+    }
 
 
 def run_query_pipeline(
@@ -445,11 +637,12 @@ def run_query_pipeline(
             "payload": {
                 "type": "error",
                 "message": "Question cannot be empty.",
-                "answer": "Please enter a question about SamarthX schools or employees.",
+                "answer": "Please enter a question about SamarthX dashboard data.",
             },
         }
 
-    question = _normalize_question(cleaned_raw)
+    followup = resolve_followup_question(cleaned_raw, history) if resolve_followup_question else None
+    question = _normalize_question(followup.resolved_question if followup else cleaned_raw)
     start_time = time.time()
     stats_state["total_queries_processed"] = int(stats_state.get("total_queries_processed", 0)) + 1
 
@@ -462,7 +655,7 @@ def run_query_pipeline(
     })
 
     # The guardrail is the only place a question is blocked (guardrails.py). It fails
-    # closed: if it is missing or raises, the question is blocked, never let through.
+    # closed if unavailable or raising unexpectedly; hybrid/strict behavior lives inside guardrail.
     unavailable_info: Dict[str, Any] = {
         "status": "BLOCKED",
         "allowed": False,
@@ -476,7 +669,11 @@ def run_query_pipeline(
     }
     if guardrail:
         try:
-            guard_info: Dict[str, Any] = guardrail.evaluate(question).to_dict()
+            guard_info: Dict[str, Any] = guardrail.evaluate(
+                cleaned_raw,
+                history=history,
+                resolved_text=question,
+            ).to_dict()
         except Exception as ge:
             logger.error(f"Guardrail evaluation error, blocking the question: {ge}")
             guard_info = dict(unavailable_info, reason=f"Guardrail error: {ge}")
@@ -492,7 +689,7 @@ def run_query_pipeline(
             "should_broadcast": False,
             "payload": {
                 "type": "chat_response",
-                "question": question,
+                "question": cleaned_raw,
                 "answer": str(guard_info.get("message") or "This question was blocked by the guardrail."),
                 "guardrail_blocked": True,
                 # Scope blocks (greeting, off topic, outside the region) are ordinary replies,
@@ -500,6 +697,30 @@ def run_query_pipeline(
                 "out_of_scope": guard_info.get("kind") == "scope",
                 "category": guard_info.get("category", "safety"),
                 "guardrail": guard_info,
+                "total_latency_ms": total_time,
+                "timestamp": time.time(),
+            },
+        }
+
+    question_intent = analyze_intent(question)
+    verdict = assess_intent(question, question_intent)
+    if not verdict.ok:
+        total_time = round((time.time() - start_time) * 1000, 1)
+        stats_state["guardrail_status"] = "BLOCKED"
+        guard_info = dict(guard_info, status="BLOCKED", allowed=False, kind="scope", category=verdict.category,
+                          reason=verdict.reason, message=verdict.message, check_type="intent")
+        return {
+            "status_code": 200,
+            "should_broadcast": False,
+            "payload": {
+                "type": "chat_response",
+                "question": cleaned_raw,
+                "answer": verdict.message,
+                "guardrail_blocked": True,
+                "out_of_scope": True,
+                "category": verdict.category,
+                "guardrail": guard_info,
+                "intent": question_intent.to_dict(),
                 "total_latency_ms": total_time,
                 "timestamp": time.time(),
             },
@@ -518,7 +739,9 @@ def run_query_pipeline(
     # ("schools in Margao"). The chart agents would ignore such a filter and return the
     # overall total, so the question goes to text-to-SQL instead.
     adhoc_terms = guard_info.get("adhoc_terms") or []
-    use_chart_agents = not adhoc_terms
+    # A numeric limit ("more than 10") or a negation ("not male") cannot be applied by a chart, so
+    # those questions are also answered by text-to-SQL, and the SQL is checked afterwards.
+    use_chart_agents = not adhoc_terms and not question_intent.needs_sql_filter and not question_intent.asks_for_rows
 
     # Step 2: Deterministic Subagent / Chart-Aligned SQL Resolution
     _emit_step(on_step, {
@@ -532,9 +755,9 @@ def run_query_pipeline(
     db_error_detail: Optional[str] = None
     try:
         if not use_chart_agents:
-            logger.info(f"Skipping chart agents: {adhoc_terms} must be filtered by text-to-SQL")
+            logger.info(f"Skipping chart agents: {adhoc_terms or question_intent.to_dict()} must be filtered by text-to-SQL")
         elif resolve_query:
-            aligned_chart = resolve_query(question, dashboard_context=dashboard_context)
+            aligned_chart = resolve_query(question, dashboard_context=dashboard_context, history=history)
         elif align_query_to_charts:
             aligned_chart = align_query_to_charts(question, dashboard_context=dashboard_context)
     except DatabaseQueryError as db_err:
@@ -588,10 +811,12 @@ def run_query_pipeline(
         "message": "Step 3: Querying database & calculating metrics...",
     })
 
-    status_code, resp_content = call_n8n_with_retry(
+    status_code, resp_content = call_sql_backend(
         question=question,
         history=history,
         dashboard_context=dashboard_context,
+        intent=question_intent.to_dict(),
+        question_intent=question_intent,
         on_step=on_step,
         ensure_n8n_fn=ensure_n8n_fn,
         max_attempts=n8n_max_attempts,
@@ -601,23 +826,7 @@ def run_query_pipeline(
     if status_code != 200:
         logger.warning(f"n8n query returned status {status_code}: {resp_content}.")
         if db_error_detail:
-            return {
-                "status_code": 200,
-                "should_broadcast": False,
-                "payload": {
-                    "type": "chat_response",
-                    "question": question,
-                    "answer": (
-                        "Unable to reach the SamarthX live PostgreSQL database right now, "
-                        "so I cannot verify the count. Please check database connectivity "
-                        "and n8n service status on the server."
-                    ),
-                    "db_error": True,
-                    "guardrail": guard_info,
-                    "total_latency_ms": total_time,
-                    "timestamp": time.time(),
-                },
-            }
+            return _db_error_result(question, guard_info, total_time)
 
         if status_code == -1:
             return {
@@ -657,6 +866,23 @@ def run_query_pipeline(
             error_detail = err_obj.get("message", resp_content)
         except Exception:
             pass
+        if "OUT_OF_SCOPE:" in (error_detail or ""):
+            reason_msg = error_detail.split("OUT_OF_SCOPE:", 1)[-1].strip()
+            return {
+                "status_code": 200,
+                "should_broadcast": False,
+                "payload": {
+                    "type": "chat_response",
+                    "question": cleaned_raw,
+                    "answer": reason_msg or format_capabilities_summary(),
+                    "guardrail_blocked": True,
+                    "out_of_scope": True,
+                    "category": "unsupported_data",
+                    "guardrail": guard_info,
+                    "total_latency_ms": total_time,
+                    "timestamp": time.time(),
+                },
+            }
         return {
             "status_code": 200,
             "should_broadcast": False,
@@ -664,6 +890,25 @@ def run_query_pipeline(
                 "type": "chat_response",
                 "question": question,
                 "answer": f"Unable to process query at this time. (Service error: {error_detail[:120] if error_detail else f'HTTP {status_code}'})",
+                "guardrail": guard_info,
+                "total_latency_ms": total_time,
+                "timestamp": time.time(),
+            },
+        }
+
+    if db_error_detail and not (resp_content or "").strip():
+        return _db_error_result(question, guard_info, total_time)
+    if not (resp_content or "").strip():
+        logger.warning(f"n8n returned an empty response for {question!r}")
+        return {
+            "status_code": 200,
+            "should_broadcast": False,
+            "payload": {
+                "type": "chat_response",
+                "question": question,
+                "answer": ("The query service returned an empty response, so I can't give a verified answer to this "
+                           "question right now. Please check that the n8n 'SamarthX AI Chat' workflow is active and its "
+                           "SQL model credentials are set, then try again."),
                 "guardrail": guard_info,
                 "total_latency_ms": total_time,
                 "timestamp": time.time(),
@@ -680,8 +925,103 @@ def run_query_pipeline(
     except Exception:
         resp_json = {"answer": resp_content}
 
+    if resp_json.get("failed"):
+        logger.warning(f"Local SQL could not produce a valid query for {question!r}: {resp_json['failed']}")
+        return {
+            "status_code": 200,
+            "should_broadcast": False,
+            "payload": {
+                "type": "chat_response",
+                "question": cleaned_raw,
+                "answer": unverified_message("I could not build a valid database query for it"),
+                "guardrail_blocked": True,
+                "out_of_scope": True,
+                "category": "unverified_answer",
+                "guardrail": guard_info,
+                "intent": question_intent.to_dict(),
+                "total_latency_ms": total_time,
+                "timestamp": time.time(),
+            },
+        }
+
+    if resp_json.get("db_error"):
+        return _db_error_result(question, guard_info, total_time)
+
+    if resp_json.get("out_of_scope") or str(resp_json.get("answer", "")).strip().startswith("OUT_OF_SCOPE:"):
+        raw_oos = str(resp_json.get("answer", "")).strip()
+        clean_oos = raw_oos.split("OUT_OF_SCOPE:", 1)[-1].strip() if "OUT_OF_SCOPE:" in raw_oos else raw_oos
+        return {
+            "status_code": 200,
+            "should_broadcast": False,
+            "payload": {
+                "type": "chat_response",
+                "question": cleaned_raw,
+                "answer": clean_oos or format_capabilities_summary(),
+                "guardrail_blocked": True,
+                "out_of_scope": True,
+                "category": "unsupported_data",
+                "guardrail": guard_info,
+                "total_latency_ms": total_time,
+                "timestamp": time.time(),
+            },
+        }
+
     answer_text = str(resp_json.get("answer", ""))
     sql_text = str(resp_json.get("sql", ""))
+
+    blocked_cols: List[str] = []
+    table_dbs: Dict[str, str] = {}
+    if catalog and hasattr(catalog, "sensitive_columns"):
+        for ds in catalog.datasets.values():
+            blocked_cols.extend(catalog.sensitive_columns(ds))
+            tname = str(ds.get("table_name") or "").strip().lower()
+            if tname and hasattr(catalog, "db_uri_for"):
+                uri = catalog.db_uri_for(ds)
+                if "/" in uri:
+                    table_dbs[tname] = uri.rsplit("/", 1)[-1].split("?")[0]
+    sql_ok, sql_reason = validate_generated_sql(sql_text, blocked_columns=blocked_cols, table_dbs=table_dbs)
+    if not sql_ok:
+        logger.warning(f"Blocked unsafe generated SQL from n8n ({sql_reason}): {sql_text}")
+        return {
+            "status_code": 200,
+            "should_broadcast": False,
+            "payload": {
+                "type": "chat_response",
+                "question": cleaned_raw,
+                "answer": "Security Alert: The generated database query did not pass read-only safety validation and was blocked.",
+                "guardrail_blocked": True,
+                "out_of_scope": False,
+                "category": "sql_validation_failed",
+                "guardrail": guard_info,
+                "total_latency_ms": total_time,
+                "timestamp": time.time(),
+            },
+        }
+
+    # Never present text-to-SQL output as an answer unless the query really applies what was asked.
+    mismatch = verify_sql_matches_intent(question_intent, sql_text)
+    if mismatch is None and not sql_text.strip():   # the workflow always returns the SQL it ran
+        mismatch = "no database query was run for it, so the figure cannot be verified"
+    if mismatch and db_error_detail:
+        return _db_error_result(question, guard_info, total_time)
+    if mismatch:
+        logger.warning(f"Rejected n8n answer for {question!r}: {mismatch} (sql={sql_text!r})")
+        return {
+            "status_code": 200,
+            "should_broadcast": False,
+            "payload": {
+                "type": "chat_response",
+                "question": cleaned_raw,
+                "answer": unverified_message(mismatch),
+                "guardrail_blocked": True,
+                "out_of_scope": True,
+                "category": "unverified_answer",
+                "guardrail": guard_info,
+                "intent": question_intent.to_dict(),
+                "total_latency_ms": total_time,
+                "timestamp": time.time(),
+            },
+        }
 
     try:
         extracted_metric = extract_stats_from_output(

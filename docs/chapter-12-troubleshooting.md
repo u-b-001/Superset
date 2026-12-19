@@ -25,11 +25,14 @@ Detailed production procedures are in [PRODUCTION_TROUBLESHOOTING.md](../PRODUCT
 | Status is not "Connected" | WebSocket server stopped | `service_manager status`, then `start` |
 | Search button stays disabled | Connection lost during a question | Ask again with Enter, or reload the page |
 | A card changes without a question | Broadcast from another window | Check the figure in Superset's chart view. Reloading reapplies the last result ([Chapter 10](chapter-10-real-time-services.md)) |
-| "Could not reach the query service" | n8n stopped | `service_manager start` |
+| "Could not reach the query service" | n8n stopped and the local model fallback is unavailable | `service_manager start`; check Ollama |
 | Workflow reported inactive | Workflow not activated | Activate it in n8n |
-| "Unable to process query" | Workflow error | Check the n8n execution, API key and credentials |
+| "The query service returned an empty response" | The old Groq workflow is still loaded, or the workflow failed | Import the new `n8n_workflow.json`, check the n8n execution and credentials |
+| "I couldn't produce a verified answer" | The model could not write SQL matching the question after 3 tries | Rephrase using dashboard fields; consider a larger `LOCAL_SQL_MODEL` |
+| "can't list individual records" or "do not include 'age'" | The question needs rows or a field that does not exist | Ask for a count or breakdown by an available field |
+| SQL questions take a minute or more | The local model is loading or the machine has no GPU | Wait for the warm-up at server start; use a smaller or faster model |
 | Valid question blocked | Guardrail false positive | Rephrase, avoiding words such as update, add or remove |
-| Off-topic questions answered | Ollama offline, or not detected by the model | Check Ollama and that the model is installed |
+| Off-topic questions answered | Ollama offline (hybrid mode) or not detected by the model | Check Ollama and that `gemma2:2b` is installed |
 | New chart not recognised | Catalog not refreshed | Wait three minutes and retry |
 | Figure looks outdated | Cached result | Wait one minute and retry |
 

@@ -23,7 +23,7 @@ SamarthX Dashboards gives education officials in Goa a single place to view work
 | Date understanding | Single days, ranges, "as of" dates, first and latest, peaks and trends | [7](chapter-07-agents-and-query-engine.md) |
 | Automatic chart discovery | New Superset charts are picked up from the metadata database | [7](chapter-07-agents-and-query-engine.md) |
 | Input guardrail | Pattern rules plus a local language model screen each question | [8](chapter-08-guardrails-and-security.md) |
-| Text-to-SQL fallback | Questions outside the charts go to an n8n workflow | [9](chapter-09-n8n-workflow.md) |
+| Text-to-SQL fallback | Questions no chart can apply go to an n8n workflow that uses a local model, with every result verified | [9](chapter-09-n8n-workflow.md) |
 | Real-time link | A WebSocket carries questions, progress, answers and chart updates | [10](chapter-10-real-time-services.md) |
 | Self-healing services | A watchdog restarts n8n and the WebSocket server when they stop | [10](chapter-10-real-time-services.md) |
 | SamarthX branding | Logo, favicon, colour palettes and chart styling, with light and dark themes | [4](chapter-04-configuration.md) |

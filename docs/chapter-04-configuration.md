@@ -28,7 +28,13 @@ Superset is configured in `superset_config.py`, which reads secrets from the env
 | `OLLAMA_URL` | `http://127.0.0.1:11434` | Ollama address |
 | `SLM_GUARDRAIL_MODEL` | `gemma2:2b` | Guardrail model |
 | `ENABLE_SLM_GUARDRAIL` | `true` | Enables the semantic check |
-| `SLM_GUARDRAIL_TIMEOUT` | `12.0` | Timeout in seconds |
+| `SLM_GUARDRAIL_TIMEOUT` | `45` | Timeout in seconds |
+| `GUARDRAIL_FAIL_MODE` | `hybrid` | `hybrid`: catalog rules decide if Ollama is down. `strict`: block every question |
+| `GUARDRAIL_MAX_QUESTION_CHARS` | `2000` | Longest accepted question |
+| `SQL_BACKEND` | `n8n` | `n8n`: workflow first, direct local model as fallback. `local`: direct first. `n8n_only` |
+| `LOCAL_SQL_MODEL` | `qwen2.5-coder:7b` | Model that writes SQL |
+| `LOCAL_SQL_TIMEOUT` | `180` | Seconds per model call; CPU-only servers are slow |
+| `LOCAL_SQL_MAX_ROWS` | `25` | Rows shown for a list answer |
 | `WS_PORT` | `5001` | WebSocket server port. The widget and service manager assume 5001 |
 
 `WS_HOST` affects only the startup banner. The server listens on all interfaces.

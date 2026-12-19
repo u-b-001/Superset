@@ -2162,7 +2162,7 @@
       statPill.className = 'sx-chat-stat-pill';
       const em = options.extracted_metric;
       const isComparison = Array.isArray(em.comparison) && em.comparison.length >= 2;
-      const pillLabel = String(em.value).includes(':') ? 'Verified Ratio:' : (isComparison ? 'Verified Total:' : 'Verified Count:');
+      const pillLabel = String(em.value).includes(':') ? 'Verified Ratio:' : (isComparison ? 'Verified Breakdown:' : 'Verified Count:');
       const pillTitle = isComparison ? (em.filter_tag || em.title) : (em.title || 'Department Metric');
       statPill.innerHTML = `
         <div>
@@ -2179,13 +2179,30 @@
 
     const msgDiv = document.createElement('div');
     msgDiv.className = 'sx-msg ' + role + (options.isBlocked ? ' blocked' : '');
-    
+    msgDiv.dataset.rawMessage = String(text || '');
+
     let formattedText = text
       .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
       .replace(/\n\n/g, '<br><br>')
       .replace(/\n/g, '<br>');
-    
+
     msgDiv.innerHTML = formattedText;
+
+    if (role === 'bot' && !options.isBlocked && options.extracted_metric && Array.isArray(options.extracted_metric.comparison) && options.extracted_metric.comparison.length >= 2) {
+      const grid = document.createElement('div');
+      grid.style.cssText = 'margin-top: 8px; padding-top: 8px; border-top: 1px solid #e2e8f0; display: flex; flex-wrap: wrap; gap: 6px;';
+      options.extracted_metric.comparison.forEach(item => {
+        const chip = document.createElement('span');
+        chip.style.cssText = 'background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 3px 8px; font-size: 11.5px; color: #0f172a;';
+        const lbl = escapeHtml(String(item.label || ''));
+        const val = typeof item.value === 'number' ? item.value.toLocaleString() : escapeHtml(String(item.value ?? ''));
+        const pct = item.pct !== undefined && item.pct !== null ? ` (${item.pct}%)` : '';
+        chip.innerHTML = `<span style="color:#475569;font-weight:500;">${lbl}:</span> <strong>${val}</strong><span style="color:#64748b;">${pct}</span>`;
+        grid.appendChild(chip);
+      });
+      msgDiv.appendChild(grid);
+    }
+
     wrapper.appendChild(msgDiv);
 
     messages.appendChild(wrapper);
@@ -2706,10 +2723,10 @@
       const question = inputEl.value.trim();
       if (!question) return;
 
-      const messageDivs = Array.from(messages.querySelectorAll('.sx-msg'));
+      const messageDivs = Array.from(messages.querySelectorAll('.sx-msg:not(.blocked)'));
       const history = messageDivs.slice(-6).map(div => ({
         role: div.classList.contains('user') ? 'user' : 'assistant',
-        content: div.textContent.trim()
+        content: (div.dataset.rawMessage || div.textContent || '').trim()
       })).filter(msg => msg.content && !msg.content.includes('Welcome!'));
 
       addMessage(question, 'user');

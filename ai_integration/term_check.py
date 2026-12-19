@@ -43,8 +43,13 @@ except ImportError:
 
 logger = logging.getLogger("samarthx.term_check")
 
-# Words that introduce a place or a named filter: "in Pune", "from X school", "at Y".
-_LEAD = re.compile(r"\b(?:in|from|at|within|across|near|around)\s+")
+# Words that introduce a place or a named filter: "in Pune", "from X school", "at Y", "named Z".
+_LEAD = re.compile(r"\b(?:in|from|at|within|across|near|around|named|called)\s+")
+# Columns where geographic or named entity identifiers typically live.
+_ENTITY_LOOKUP_COL_RE = re.compile(
+    r"(address|district|taluka|block|city|state|village|location|place|pincode|region|zone|cluster|_name$)",
+    re.IGNORECASE,
+)
 # A phrase ends at punctuation or at a word joining two clauses.
 _PHRASE_END = re.compile(r"[?,.;:!()\"]|\b(?:and|or|vs|versus|with|for|who|that|which|where)\b")
 _WORD = re.compile(r"[a-z0-9]+")
@@ -52,6 +57,16 @@ _NUMBER = re.compile(r"\d+(?:st|nd|rd|th)?")
 
 _TEXT_TYPES = ("CHAR", "TEXT", "STRING", "VARCHAR")
 _CACHE_SECONDS = 600.0
+
+# Structural / grammar words that may follow a preposition ("in detail", "in general",
+# "in total", "from state") without naming an out-of-region place.
+_GRAMMAR_QUALIFIERS = frozenset({
+    "detail", "details", "brief", "summary", "general", "overall", "state", "system",
+    "dashboard", "database", "bifurcation", "bifurcate", "breakdown", "breakup", "split",
+    "ratio", "proportion", "percentage", "category", "categories", "level", "levels",
+    "type", "types", "group", "groups", "order", "ascending", "descending", "whole",
+    "total", "count", "full", "simple", "short", "table", "chart", "format",
+})
 
 _vocab_cache: Tuple[float, Set[str]] = (-1.0, set())
 _found_cache: Dict[str, Tuple[bool, float]] = {}
@@ -98,13 +113,18 @@ def _vocabulary() -> Set[str]:
 
 
 def _is_known(word: str, vocab: Set[str]) -> bool:
-    return word in STOP_WORDS or bool(_NUMBER.fullmatch(word)) or stem(word) in vocab
+    return (
+        word in STOP_WORDS
+        or word in _GRAMMAR_QUALIFIERS
+        or bool(_NUMBER.fullmatch(word))
+        or stem(word) in vocab
+    )
 
 
 # ── Looking a word up in the data ────────────────────────────────────────────
 
 def _found_in_data(word: str) -> Optional[bool]:
-    """True if the word appears in any text column of any dataset, False if nowhere.
+    """True if the word appears in any safe, non-PII text column of any dataset, False if nowhere.
 
     None means a database could not be searched, so the caller should not guess.
     """
@@ -115,10 +135,21 @@ def _found_in_data(word: str) -> Optional[bool]:
     pattern = catalog.sql_literal(r"\m" + word + r"\M")   # whole word, case-insensitive below
     searched_all = True
     for ds in catalog.datasets.values():
+        sens = catalog.sensitive_columns(ds) if hasattr(catalog, "sensitive_columns") else set()
         cols = [
             c for c, info in (ds.get("columns") or {}).items()
-            if not info.get("expression") and any(t in (info.get("type") or "") for t in _TEXT_TYPES)
+            if c not in sens
+            and not info.get("expression")
+            and _ENTITY_LOOKUP_COL_RE.search(str(c))
+            and any(t in (info.get("type") or "") for t in _TEXT_TYPES)
         ]
+        if not cols:
+            cols = [
+                c for c, info in (ds.get("columns") or {}).items()
+                if c not in sens
+                and not info.get("expression")
+                and any(t in (info.get("type") or "") for t in _TEXT_TYPES)
+            ]
         if not cols:
             continue
         condition = " OR ".join('CAST("{}" AS TEXT) ~* {}'.format(c.replace('"', '""'), pattern) for c in cols)
@@ -157,11 +188,24 @@ def _filter_phrases(lower: str) -> List[List[str]]:
     return phrases
 
 
+def _example_slice_topics() -> str:
+    names: List[str] = []
+    for s in sorted(catalog.slices.values(), key=lambda item: "big_number" not in (item.get("viz_type") or "")):
+        n = str(s.get("slice_name") or "").strip()
+        if n and n not in names:
+            names.append(n)
+        if len(names) == 2:
+            break
+    if not names:
+        return "available dashboard charts"
+    return " or ".join(f'"{n}"' for n in names)
+
+
 def _refusal(subject: str, region: str) -> str:
     return (
         f"Sorry, I can't answer that. I couldn't find {subject} in the SamarthX data, which covers "
-        f"{region} only, so I have no figures for it. Try asking about {region}, for example "
-        "\"How many schools are onboarded?\" or \"How many teachers are there?\""
+        f"{region} only, so I have no figures for it. Try asking about {region}, for example about "
+        f"{_example_slice_topics()}."
     )
 
 
@@ -181,9 +225,27 @@ def check_question_terms(question: str) -> Optional[Dict[str, Any]]:
     region = coverage_label()
 
     vocab = _vocabulary()
+    # Words that are explicit literal search patterns in a text-search clause (e.g. "schools named 'abc'")
+    # should go to text-to-SQL LIKE matching instead of being rejected by whole-word lookup.
+    search_literal_words: Set[str] = set()
+    try:
+        try:
+            from ai_integration.question_intent import analyze_intent  # type: ignore
+        except ImportError:
+            from question_intent import analyze_intent  # type: ignore
+        it = analyze_intent(question or "")
+        for ts in getattr(it, "text_searches", None) or []:
+            for tok in _WORD.findall(ts.pattern.lower()):
+                search_literal_words.add(tok)
+    except Exception:
+        pass
+
     unknown: List[str] = []
     for phrase in _filter_phrases(lower):
-        unknown += [w for w in phrase if not _is_known(w, vocab) and w not in unknown]
+        unknown += [
+            w for w in phrase
+            if not _is_known(w, vocab) and w not in search_literal_words and w not in unknown
+        ]
     if not unknown:
         return None
 

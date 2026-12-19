@@ -712,6 +712,7 @@ To ensure the AI Assistant shows `WS: Online` over HTTPS and returns accurate da
    ```bash
    curl -fsSL https://ollama.com/install.sh | sh     # also installs and starts the ollama systemd service
    ollama pull gemma2:2b
+   ollama pull qwen2.5-coder:7b   # text-to-SQL model used by the n8n workflow
    curl -s http://127.0.0.1:11434/api/tags | grep gemma2   # confirm the model is installed
    ```
 
@@ -733,7 +734,9 @@ To ensure the AI Assistant shows `WS: Online` over HTTPS and returns accurate da
 5. **Import and activate the n8n workflow**:
    - Open n8n (`http://127.0.0.1:5678` via SSH tunnel `ssh -L 5678:127.0.0.1:5678 user@172.16.0.106`).
    - Import `/opt/superset/ai_integration/n8n_workflow.json`.
-   - Set the LLM API key placeholder (`Bearer YOUR_GROQ_API_KEY`, or switch HTTP nodes to your configured Gemini/LLM endpoint) and verify the target model is active.
+   - The workflow uses the local Ollama model (`qwen2.5-coder:7b`); no API key is needed. Pull it with `ollama pull qwen2.5-coder:7b` and make sure `http://127.0.0.1:11434` is reachable from n8n (use `host.docker.internal` if n8n runs in Docker).
+   - Create the two read-only Postgres credentials, select them in the query nodes and activate the workflow.
+   - Optional `.env` settings: `SQL_BACKEND` (`n8n` default, `local`, `n8n_only`), `LOCAL_SQL_MODEL`, `LOCAL_SQL_TIMEOUT`, `GUARDRAIL_FAIL_MODE`.
    - Configure the two PostgreSQL credential entries named **`SamarthX Data DB`** (`172.16.0.119:5432/employee_db`) and **`SamarthX Org DB`** (`172.16.0.119:5432/org_db`).
    - Toggle the workflow **Active** so `POST http://127.0.0.1:5678/webhook/ai-chat` responds live.
 
@@ -860,6 +863,7 @@ mkdir -p /opt/superset/logs
 # Install Ollama and the guardrail model (required: the guardrail blocks every question without it)
 curl -fsSL https://ollama.com/install.sh | sh
 ollama pull gemma2:2b
+ollama pull qwen2.5-coder:7b   # text-to-SQL model used by the n8n workflow
 
 # Install Node.js 20 LTS & n8n
 curl -fsSL https://deb.nodesource.com/setup_20.x | sudo -E bash -

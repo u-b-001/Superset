@@ -8,8 +8,8 @@ Everything a new team member needs to run this project locally and deploy it.
 
 A customized Apache Superset (v6.0.0) dashboard application for SamarthX (Goa education data), with:
 - Custom SamarthX branding (logo, colors, favicon)
-- 2 dashboards, 17 charts (employee + school data)
-- An **AI chat assistant** (natural language → SQL) powered by n8n + Google Gemini 2.5 Flash
+- 2 dashboards, 16 charts (employee + school data)
+- An **AI chat assistant**: answers from the dashboard charts, and from verified SQL written by a **local model (Ollama)** through an n8n workflow. No external AI service or API key. It declines questions it cannot answer exactly instead of guessing
 
 ---
 
@@ -28,22 +28,25 @@ A customized Apache Superset (v6.0.0) dashboard application for SamarthX (Goa ed
 ┌─────────────────────────────────────────────────────┐
 │  WebSocket Server (port 5001)                       │
 │  - Bidirectional Chat streaming                     │
-│  - Ollama Guardrail inspection (gemma2:2b)          │
+│  - Guardrail: security, grounding, question intent, │
+│    Ollama gemma2:2b                                 │
+│  - Chart agents, then SQL path with verification    │
 │  - Live Stats Extraction & Broadcast Engine         │
 └───────────────┬─────────────────────────────────────┘
                 │ Proxy AI queries
                 ▼
 ┌─────────────────────────────────────────────────────┐
 │  n8n (port 5678) - workflow engine                  │
-│   Webhook → Gemini (SQL) → Validate → Postgres →    │
-│   Gemini (format answer) → Respond                  │
+│   Webhook → Ollama (SQL) → Prepare SQL → Postgres → │
+│   Format Answer (code, from rows) → Respond         │
 └───────┬──────────────────────────┬──────────────────┘
-        │ LLM                       │ data query
+        │ local LLM                 │ read-only query
         ▼                           ▼
-┌──────────────┐         ┌────────────────────────────┐
-│  Gemini API  │         │ Data DB 172.16.0.119:5432  │
-│  2.5 Flash   │         │ employee_db + org_db       │
-└──────────────┘         └────────────────────────────┘
+┌──────────────────┐     ┌────────────────────────────┐
+│ Ollama 11434     │     │ Data DB 172.16.0.119:5432  │
+│ qwen2.5-coder:7b │     │ employee_db + org_db       │
+│ gemma2:2b        │     └────────────────────────────┘
+└──────────────────┘
 
 Superset metadata DB: PostgreSQL localhost:5432/superset
 ```
@@ -90,7 +93,7 @@ Send your teammate through a secure channel (password manager / encrypted messag
 - Python 3.10
 - PostgreSQL 18 (or 16+)
 - Node.js (for n8n)
-- Google Gemini API Key
+- Ollama with the models `gemma2:2b` and `qwen2.5-coder:7b`
 
 ### Step 1: Clone the repo
 ```bash
@@ -166,12 +169,15 @@ Open http://127.0.0.1:5000 - dashboards + logo should appear. Both n8n and WebSo
 
 ---
 
-## PART C: AI Chat Setup (n8n + Gemini)
+## PART C: AI Chat Setup (n8n + local Ollama models)
 
-The AI chat needs n8n and a Google Gemini API Key. Setup details are in `ai_integration/`.
+The AI chat needs n8n and Ollama. No API key is needed. Setup details are in `ai_integration/README.md` and `ai_integration/n8n_workflow_guide.md`.
 
-### Step 1: Get a Gemini API Key
-Create an API key in Google AI Studio and configure it in the HTTP Request nodes inside n8n.
+### Step 1: Install Ollama and the models
+```bash
+ollama pull gemma2:2b            # guardrail
+ollama pull qwen2.5-coder:7b     # text-to-SQL
+```
 
 ### Step 2: Install + start n8n
 ```bash
@@ -202,13 +208,17 @@ Open http://localhost:5678 → Credentials → Add → Postgres. Create BOTH:
 4. Toggle **Active** (top-right) to ON
 5. Save
 
+The workflow calls Ollama at `http://127.0.0.1:11434`. If n8n runs in Docker, change the URL in the **Ollama Generate SQL** node to `http://host.docker.internal:11434/api/generate`.
+
+If the workflow is not imported or inactive, the system still answers SQL questions through the direct local model (slower to set up, same checks). Set `SQL_BACKEND` in `.env` to choose (`n8n` default, `local`, `n8n_only`).
+
 ### Step 6: Test
 ```bash
 curl -X POST http://localhost:5678/webhook/ai-chat \
   -H "Content-Type: application/json" \
   -d "{\"question\": \"How many teachers are in Goa?\"}"
 ```
-Expected: `{"answer": "There are 14,376 teachers in Goa."}`
+Python normally supplies the prompt and rules, so the easiest test is the chat widget: ask "How many male regular teachers are there?" (instant, from the chart) and "How many employees are not male?" (answered by SQL, takes up to a minute on a CPU-only machine).
 
 > Requires network access to 172.16.0.119 (VPN if off-site).
 
@@ -264,10 +274,10 @@ superset/
 | Superset version | 6.0.0 |
 | Python | 3.10 |
 | PostgreSQL | 18 |
-| AI model | gemini-2.5-flash |
+| AI models | Ollama: qwen2.5-coder:7b (SQL), gemma2:2b (guardrail) |
 | Local Superset | http://127.0.0.1:5000 |
 | n8n | http://localhost:5678 |
-| Gemini API | https://generativelanguage.googleapis.com |
+| Ollama | http://127.0.0.1:11434 |
 | Data DB | 172.16.0.119:5432 (employee_db, org_db) |
 | Production server | 172.16.0.106 (bot.demosamarthx.du.ac.in) |
 

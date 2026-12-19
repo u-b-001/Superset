@@ -5,8 +5,9 @@ Nothing here knows about specific charts, tables or dashboards — only English
 (stop words, plural/verb endings, common abbreviations).
 """
 
+import difflib
 import re
-from typing import Dict, Iterable, List, Set, Tuple
+from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 STOP_WORDS: Set[str] = {
     # question / filler words
@@ -67,3 +68,67 @@ def stems_of(parts: Iterable[str]) -> Set[str]:
         if p:
             out |= content_stems(str(p).replace("_", " "))
     return out
+
+
+# Universal analytics grammar words (strictly domain-agnostic query structure terms)
+_ACTION_CANONICAL_WORDS: Tuple[str, ...] = (
+    "bifurcation",
+    "bifurcate",
+    "breakdown",
+    "distribution",
+    "proportion",
+    "comparison",
+    "percentage",
+    "categorization",
+    "segregation",
+    "classification",
+    "average",
+    "median",
+    "minimum",
+    "maximum",
+)
+
+
+def normalize_against_catalog(text: str, extra_terms: Optional[Iterable[str]] = None) -> str:
+    """Correct high-confidence spelling typos using live catalog vocabulary and action terms.
+
+    Preserves exact catalog words, stop words, short codes (e.g. sc, st, obc), and
+    unknown proper nouns that do not strongly resemble known schema/query terms.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+
+    # Common multi-word contraction typo
+    norm = re.sub(r"\bhow\s+man\b", "how many", raw, flags=re.IGNORECASE)
+
+    candidates: Set[str] = set(_ACTION_CANONICAL_WORDS)
+    if extra_terms:
+        for term in extra_terms:
+            for tok in re.findall(r"[a-z]{4,}", str(term).lower()):
+                candidates.add(tok)
+    candidate_stems = {stem(c) for c in candidates}
+    cand_list = sorted(candidates)
+
+    def _replace(match: re.Match) -> str:
+        word = match.group(0)
+        low = word.lower()
+        if len(low) < 5 or low in STOP_WORDS or low in candidates or stem(low) in candidate_stems:
+            return word
+        same_initial = [c for c in cand_list if c[0] == low[0] and abs(len(c) - len(low)) <= 3]
+        if not same_initial:
+            return word
+        close = difflib.get_close_matches(low, same_initial, n=1, cutoff=0.82)
+        if not close:
+            return word
+        replacement = close[0]
+        # Never turn a valid root verb/noun into a past-tense/plural inflection (e.g. "delete" -> "deleted")
+        if replacement in (low + "d", low + "ed", low + "s", low + "es") or stem(replacement) == low:
+            return word
+        if word.isupper():
+            return replacement.upper()
+        if word[0].isupper():
+            return replacement.capitalize()
+        return replacement
+
+    return re.sub(r"\b[A-Za-z]{5,}\b", _replace, norm)

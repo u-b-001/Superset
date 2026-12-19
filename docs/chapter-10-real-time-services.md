@@ -10,7 +10,7 @@ The WebSocket is the live link between the dashboard in the browser and the assi
 |---|---|
 | Transport | Carries questions to the server and answers back |
 | Context | Sends the open dashboard and its visible charts with each question, so the agents can favour them |
-| Orchestration | The server behind it runs the guardrail, then the agents, then n8n if needed |
+| Orchestration | The server behind it runs the guardrail, then the agents, then the SQL path (n8n) if needed |
 | Progress | Reports each processing step as it happens |
 | Chart sync | Sends the answer's chart and values, which the browser uses to highlight and update cards |
 | Broadcast | Pushes the latest result to every connected window, including those that did not ask |
@@ -23,7 +23,7 @@ The language model and databases are never reached by the browser directly. The 
 | Need | WebSocket | HTTP fallback (`/api/ai-chat`) |
 |---|---|---|
 | Step-by-step progress | Yes | No, one response at the end |
-| Specialist agents | Yes | No, guardrail and n8n only |
+| Specialist agents | Yes | Yes, same pipeline |
 | Chart sync in the asking window | Yes | No, the response carries no statistics |
 | Updates to other windows | Yes | No |
 | Connection | Stays open | One request per question |
@@ -132,7 +132,7 @@ If n8n is unreachable, the server starts it and makes up to eight attempts, 2.5 
 | Method | `/api/ai-chat` |
 |---|---|
 | `GET` | Health status |
-| `POST` | Guardrail, then n8n |
+| `POST` | The shared pipeline: guardrail, agents, then SQL path |
 | `OPTIONS` | CORS preflight |
 
 ## 10.6 Service manager

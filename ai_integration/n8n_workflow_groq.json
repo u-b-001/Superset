@@ -1,0 +1,313 @@
+{
+  "id": "samarthx-ai-chat-001",
+  "name": "SamarthX AI Chat - Text to SQL",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "ai-chat",
+        "responseMode": "responseNode",
+        "options": {
+          "allowedOrigins": "*"
+        }
+      },
+      "id": "webhook-node",
+      "name": "Webhook",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "webhookId": "ai-chat"
+    },
+    {
+      "parameters": {
+        "jsCode": "const body = $input.first().json.body || {};\nconst rawQuestion = String(body.question || '').trim();\nconst question = rawQuestion\n  .replace(/\\bhow\\s+man\\b/gi, 'how many')\n  .replace(/\\bmanagd\\b/gi, 'managed');\nconst history = Array.isArray(body.history) ? body.history : [];\nconst schemaCtx = (body.schema_context && typeof body.schema_context === 'object') ? body.schema_context : {};\nconst region = String(body.coverage_region || 'this deployment');\nconst datasets = Array.isArray(schemaCtx.datasets) ? schemaCtx.datasets : [];\nconst blockedColumns = Array.isArray(schemaCtx.blocked_columns) ? schemaCtx.blocked_columns : [];\n\nlet schemaText = '';\nif (datasets.length > 0) {\n  schemaText = datasets.map(ds => {\n    const cols = (ds.columns || []).map(c => `${c.name} (${c.type || 'TEXT'}${c.expression ? ', expr: ' + c.expression : ''})`).join(', ');\n    const vals = ds.categorical_values ? Object.entries(ds.categorical_values).map(([k, v]) => `  - ${k}: ${JSON.stringify(v)}`).join('\\n') : '';\n    const filters = (ds.chart_filters || []).map(f => `  - [${f.slice_name}] metric=${f.metric}; filters=${(f.where || []).join(' AND ')}`).join('\\n');\n    return [\n      `DATABASE: ${ds.db || 'employee_db'}`,\n      `SOURCE TABLE / VIEW: ${ds.from_clause}`,\n      `SAFE COLUMNS: ${cols}`,\n      vals ? `KNOWN CATEGORICAL VALUES:\\n${vals}` : '',\n      filters ? `DASHBOARD CHART FILTERS (preserve active/test exclusions when relevant):\\n${filters}` : ''\n    ].filter(Boolean).join('\\n');\n  }).join('\\n\\n--------------------------------------------------------------------------------\\n\\n');\n} else {\n  schemaText = 'Use only verified dashboard tables discovered from the live schema (employee_db and org_db). Always apply active/non-archived filters (deleted_at IS NULL, is_archived = false where present).';\n}\n\nconst blockedNote = blockedColumns.length > 0\n  ? `\\n5. NEVER select, filter on, or expose sensitive columns: ${blockedColumns.join(', ')}.`\n  : '';\n\nconst systemPrompt = [\n  `You are a PostgreSQL expert for the SamarthX analytics dashboard (${region}).`,\n  'Convert the user question into ONE valid, read-only PostgreSQL SELECT query.',\n  '',\n  'OUTPUT FORMAT (MANDATORY):',\n  'Line 1: DATABASE: <db_name>',\n  'Line 2+: raw SQL query only (no markdown fences, no commentary).',\n  'OR, if ANY condition/concept requested by the user cannot be answered from the LIVE DATABASE METADATA columns below (such as missing columns or untracked metrics), DO NOT guess or drop conditions; output strictly ONE line:',\n  'OUT_OF_SCOPE: <concise reason explaining which requested field is unavailable>',\n  '',\n  'CRITICAL RULES:',\n  '1. ONLY single-statement SELECT (or WITH ... SELECT). NEVER run INSERT, UPDATE, DELETE, DROP, ALTER, TRUNCATE, CREATE, GRANT, REVOKE, COPY, or EXECUTE.',\n  '2. Add LIMIT 1000 unless it is a COUNT/SUM/GROUP BY aggregate.',\n  '3. For case-insensitive text filtering use LOWER(TRIM(CAST(col AS TEXT))) or UPPER(TRIM(CAST(col AS TEXT))).',\n  '4. For breakdown or wise/bifurcation questions, return GROUP BY categories ordered by count DESC.' + blockedNote,\n  '',\n  '=== LIVE DATABASE METADATA FROM SUPERSET ===',\n  schemaText\n].join('\\n');\n\nlet historyText = '';\nif (history.length > 0) {\n  historyText = '=== CONVERSATION HISTORY ===\\n' + history.map(msg => `${String(msg.role || 'user').toUpperCase()}: ${msg.content || ''}`).join('\\n') + '\\n\\n';\n}\n\nreturn [{ json: { question, blockedColumns, fullPrompt: systemPrompt + '\\n\\n' + historyText + 'User question: ' + question } }];"
+      },
+      "id": "build-prompt",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        440,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_GROQ_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"qwen/qwen3.8-27b\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify($json.fullPrompt) }}\n    }\n  ],\n  \"temperature\": 0\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "groq-sql",
+      "name": "Groq Generate SQL",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        640,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "delayBetweenTries": 1000
+    },
+    {
+      "parameters": {
+        "jsCode": "const responseData = $input.first().json;\nlet raw = '';\n\n// Support both Groq / OpenAI format and Gemini format\nif (responseData.choices && responseData.choices[0] && responseData.choices[0].message) {\n  raw = responseData.choices[0].message.content.trim();\n} else if (responseData.candidates && responseData.candidates[0] && responseData.candidates[0].content) {\n  raw = responseData.candidates[0].content.parts[0].text.trim();\n} else {\n  raw = JSON.stringify(responseData);\n}\n\nif (/OUT_OF_SCOPE:/i.test(raw)) {\n  const msg = raw.split(/OUT_OF_SCOPE:/i)[1].trim() || 'Requested attributes are not available in these datasets.';\n  throw new Error('OUT_OF_SCOPE: ' + msg);\n}\n\n// Extract DATABASE marker\nlet db = '';\nconst dbMatch = raw.match(/DATABASE:\\s*(employee_db|org_db)/i);\nif (dbMatch) {\n  db = dbMatch[1].toLowerCase();\n}\n\n// Clean raw code fences\nlet cleanedRaw = raw.replace(/```sql/gi, '').replace(/```/g, '').trim();\n\n// Extract SELECT / WITH statement\nlet sql = '';\nlet sqlMatch = cleanedRaw.match(/((?:WITH|SELECT)[\\s\\S]+?)(?:;\\s*$|$)/i);\nif (sqlMatch) {\n  sql = sqlMatch[1].trim();\n} else {\n  sql = cleanedRaw;\n}\n\n// Fallback database selection if marker not found\nif (!db) {\n  if (/schools/i.test(sql)) {\n    db = 'org_db';\n  } else {\n    db = 'employee_db';\n  }\n}\n\n// STRICT SAFETY VALIDATION\nif (sql.includes(';')) { throw new Error('Multiple SQL statements blocked'); }\nconst forbidden = /\\b(INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|GRANT|REVOKE|EXECUTE|COPY|INFORMATION_SCHEMA|PG_CATALOG|PG_SHADOW|PG_AUTHID)\\b|--|\\/\\*/i;\nif (forbidden.test(sql)) { throw new Error('Unsafe SQL blocked: ' + sql); }\nif (!/^\\s*(?:SELECT|WITH)\\b/i.test(sql)) { throw new Error('Only SELECT/WITH allowed: ' + sql); }\n\nconst blockedCols = $('Build Prompt').first().json.blockedColumns || [];\nfor (const col of blockedCols) {\n  const esc = String(col).replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&');\n  if (esc && new RegExp('\\\\b' + esc + '\\\\b', 'i').test(sql)) {\n    throw new Error('Blocked sensitive column reference: ' + col);\n  }\n}\n\nif (!/LIMIT/i.test(sql) && !/COUNT|SUM|AVG|MIN|MAX|GROUP BY/i.test(sql)) {\n  sql = sql.replace(/;?\\s*$/, '') + ' LIMIT 1000';\n}\n\nreturn [{ json: { db: db, sql: sql, question: $('Build Prompt').first().json.question } }];"
+      },
+      "id": "validate-sql",
+      "name": "Validate and Route",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        840,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "typeValidation": "loose"
+          },
+          "conditions": [
+            {
+              "id": "cond1",
+              "leftValue": "={{ $json.db }}",
+              "rightValue": "org_db",
+              "operator": {
+                "type": "string",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "route-if",
+      "name": "Is School Query",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1040,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "pg-org",
+      "name": "Query Org DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1260,
+        200
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "samarthx-org-db",
+          "name": "SamarthX Org DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "={{ $json.sql }}",
+        "options": {}
+      },
+      "id": "pg-emp",
+      "name": "Query Employee DB",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1260,
+        400
+      ],
+      "credentials": {
+        "postgres": {
+          "id": "samarthx-data-db",
+          "name": "SamarthX Data DB"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.groq.com/openai/v1/chat/completions",
+        "authentication": "none",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "Bearer YOUR_GROQ_API_KEY"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={\n  \"model\": \"qwen/qwen3.8-27b\",\n  \"messages\": [\n    {\n      \"role\": \"user\",\n      \"content\": {{ JSON.stringify('The user asked: ' + $('Validate and Route').first().json.question + '\\n\\nThe database query returned ' + $input.all().length + ' rows.\\n\\nHere is a sample of the first 10 rows: ' + JSON.stringify($input.all().map(i => i.json).slice(0, 10)) + '\\n\\nWrite a short, clear, natural-language response. If there are many rows, display the first few nicely and mention the total count. Only state the response.') }}\n    }\n  ],\n  \"temperature\": 0.2\n}",
+        "options": {
+          "timeout": 30000
+        }
+      },
+      "id": "groq-format",
+      "name": "Groq Format Answer",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1480,
+        300
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "delayBetweenTries": 1000
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={\n  \"answer\": {{ JSON.stringify($json.choices ? $json.choices[0].message.content : ($json.candidates ? $json.candidates[0].content.parts[0].text : 'No answer generated.')) }},\n  \"sql\": {{ JSON.stringify($('Validate and Route').first().json.sql || '') }},\n  \"db\": {{ JSON.stringify($('Validate and Route').first().json.db || '') }}\n}"
+      },
+      "id": "respond",
+      "name": "Respond",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1,
+      "position": [
+        1700,
+        300
+      ]
+    }
+  ],
+  "connections": {
+    "Webhook": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Groq Generate SQL",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Generate SQL": {
+      "main": [
+        [
+          {
+            "node": "Validate and Route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate and Route": {
+      "main": [
+        [
+          {
+            "node": "Is School Query",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Is School Query": {
+      "main": [
+        [
+          {
+            "node": "Query Org DB",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Query Employee DB",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Org DB": {
+      "main": [
+        [
+          {
+            "node": "Groq Format Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Query Employee DB": {
+      "main": [
+        [
+          {
+            "node": "Groq Format Answer",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Groq Format Answer": {
+      "main": [
+        [
+          {
+            "node": "Respond",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "active": true
+}

@@ -35,7 +35,9 @@ Type a question and press **Enter** or select **Search**. The panel shows each s
 | Peak | Which month had the most onboardings? |
 | Trend | Show the monthly onboarding trend |
 
-Common misspellings such as "schoool" and "secodary" are corrected automatically. Up to six recent messages are sent with each question, and the n8n workflow uses them to understand follow-ups.
+Common misspellings such as "schoool" and "secodary" are corrected automatically. Recent messages are sent with each question so follow-ups such as "and females?" or "what about secondary?" are understood.
+
+Questions that need SQL (a negation such as "employees who are not male", a numeric limit such as "more than 10 years of experience", or a value no chart uses) are slower, roughly 20-60 seconds, because a local model writes the query. Chart questions are instant.
 
 ## 6.3 Reading an answer
 
@@ -46,13 +48,22 @@ An answer can include:
 - The database and SQL used, when available
 - The guardrail result and response time
 
-Answers produced by the n8n workflow do not include their SQL.
+Answers that needed SQL also show the exact query that was run, in the activity log.
 
 ## 6.4 Live chart sync
 
 When an answer relates to a chart on the page, the assistant highlights the card and shows a callout. It can also update big-number cards and ECharts elements to match. Other open dashboard windows receive the same update through the [WebSocket](chapter-10-real-time-services.md), including windows opened by other users. These changes are visual and do not alter the stored chart or data.
 
-## 6.5 Blocked questions
+## 6.5 Questions the assistant will not answer
+
+The assistant answers only what it can verify. It will say so, and suggest a question it can answer, when:
+
+| You ask | Why it is declined |
+|---|---|
+| A list of people or records ("list of employees under 18") | Only counts, breakdowns and verified totals are given for charts; a list needs verified SQL |
+| A numeric limit on a field the data does not have ("under the age of 18", "salary of teachers") | There is no such field |
+| A question about another state or a place not in the records | The data covers Goa only |
+| An answer that could not be checked against your question | It would be a guess |
 
 Requests to change data, obtain credentials or override the assistant's rules are refused with a security notice.
 

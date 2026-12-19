@@ -18,7 +18,7 @@ Install these on your machine:
 | Python | 3.10 | https://www.python.org/downloads/release/python-31011/ |
 | PostgreSQL | 18 (or 16+) | https://www.postgresql.org/download/ |
 | Node.js | LTS | https://nodejs.org/ (needed for n8n) |
-| Google Gemini | API key | https://aistudio.google.com/ (for AI chat) |
+| Ollama | latest | https://ollama.com/download (local models for the AI chat) |
 | Git | latest | https://git-scm.com/ |
 
 Verify installs:
@@ -160,17 +160,21 @@ You should see:
 
 ## ✅ At this point, Superset is fully working (dashboards + charts).
 
-The AI chat (Part 8 below) is optional and needs n8n + Gemini API Key.
+The AI chat (Part 8 below) is optional and needs n8n + Ollama (no API key).
 
 ---
 
 ## 8. AI Chat Setup (Optional but recommended)
 
-The chat widget is already embedded (from step 6). It needs n8n + Google Gemini API Key.
+The chat widget is already embedded (from step 6). It needs n8n + Ollama. No API key is required; the models run on your machine.
 
-### 8a. Get a Gemini API Key
-Obtain a Google Gemini API Key from [Google AI Studio](https://aistudio.google.com/).
-Create the key and save it. You will configure this key in your n8n workflow.
+### 8a. Install Ollama and the models
+Install Ollama, then:
+```powershell
+ollama pull gemma2:2b
+ollama pull qwen2.5-coder:7b
+```
+`gemma2:2b` is the guardrail and `qwen2.5-coder:7b` writes SQL. The first question after a restart is slow while the model loads.
 
 ### 8b. Install and start n8n
 ```powershell
@@ -185,6 +189,7 @@ In a new terminal (keep n8n running):
 cd path\to\superset
 n8n import:workflow --input=ai_integration\n8n_workflow.json
 ```
+If an older "SamarthX AI Chat" workflow exists, delete it first so the new one (11 nodes, local model) replaces it.
 
 ### 8d. Create the two database credentials in n8n
 
@@ -223,13 +228,7 @@ In the n8n UI (http://localhost:5678):
 5. Save
 
 ### 8f. Test the AI
-```powershell
-curl -X POST http://localhost:5678/webhook/ai-chat -H "Content-Type: application/json" -d "{\"question\": \"How many teachers are in Goa?\"}"
-```
-Expected:
-```json
-{"answer": "There are 14,376 teachers in Goa."}
-```
+The easiest test is the chat widget (step 8g), because Python supplies the prompt and rules to the workflow. Check that `http://localhost:5678` shows the workflow as Active and that `ollama list` shows both models.
 
 > **Requires network access to 172.16.0.119.** If you're off-site, connect the VPN first. Test with:
 > ```powershell
@@ -246,7 +245,9 @@ Expected:
    - "How many schools are onboarded?"
    - "How many government schools?"
 
-Responses from Gemini are fast and processed on Google's hosted infrastructure.
+Chart questions answer instantly. Questions that need SQL (for example "How many employees are not male?") are written by the local model and take longer, up to a minute on a machine without a GPU. Nothing is sent to an external service.
+
+The assistant answers only what it can verify. It will say so, instead of guessing, for list requests ("list of employees under 18"), fields the data does not have (age, salary) and places outside Goa.
 
 ---
 
@@ -283,7 +284,9 @@ python run_superset.py run -p 5000 --with-threads --reload
 | Chat button missing | Widget not copied / on login page | Redo step 6; button only shows after login |
 | Chat "Error connecting" | n8n not running | `n8n start` |
 | Chat returns nothing | n8n credential missing | Create credentials (step 8d) |
-| Gemini API Error | API key wrong/missing | Paste a valid Google AI Studio API key in the n8n HTTP Request nodes |
+| "query service returned an empty response" | Old workflow still loaded | Replace it with the new `n8n_workflow.json` (step 8c) |
+| "I couldn't produce a verified answer" | The local model could not write SQL matching the question | Rephrase using dashboard fields; see `ai_integration/n8n_workflow_guide.md` |
+| SQL questions very slow | Ollama model loading, no GPU | Wait for the warm-up; use a smaller model |
 
 For deeper issues see `PRODUCTION_TROUBLESHOOTING.md`.
 
@@ -305,10 +308,10 @@ For deeper issues see `PRODUCTION_TROUBLESHOOTING.md`.
 |---------|--------------|
 | Superset | http://127.0.0.1:5000 |
 | n8n | http://localhost:5678 |
-| Gemini API | https://generativelanguage.googleapis.com |
+| Ollama | http://127.0.0.1:11434 |
 | Data DB | 172.16.0.119:5432 (employee_db, org_db) |
 | Metadata DB | localhost:5432/superset |
-| AI model | gemini-2.5-flash |
+| AI models | qwen2.5-coder:7b (SQL), gemma2:2b (guardrail) |
 
 Other docs:
 - `ai_integration/README.md` - AI chat architecture

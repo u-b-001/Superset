@@ -8,8 +8,8 @@ SamarthX Dashboards is a customised Apache Superset 6.0.0 application for Goa St
 | **Dashboards** | Employees on SamarthX : Goa State; SamarthX School Onboarding: Goa |
 | **Charts** | 16 (10 employee, 6 school) |
 | **Data sources** | PostgreSQL: `employee_db` and `org_db` |
-| **Assistant** | Chart-aware agents, with an n8n text-to-SQL workflow as fallback |
-| **Documentation date** | 1 December 2026 |
+| **Assistant** | Chart-aware agents; questions no chart can apply go to an n8n workflow with a local model; every answer is verified |
+| **Documentation date** | 19 December 2026 |
 
 ## Contents
 
@@ -38,9 +38,9 @@ SamarthX Dashboards is a customised Apache Superset 6.0.0 application for Goa St
 
 | Chapter | Title | What it covers |
 |---|---|---|
-| 7 | [Agents and Query Engine](chapter-07-agents-and-query-engine.md) | Routing, specialist agents, chart catalog, date parsing |
+| 7 | [Question Intent, Agents and Query Engine](chapter-07-agents-and-query-engine.md) | Follow-ups, question intent, routing, specialist agents, SQL path |
 | 8 | [Guardrails and Security](chapter-08-guardrails-and-security.md) | Input checks, SQL validation, access control, privacy |
-| 9 | [n8n Text-to-SQL Workflow](chapter-09-n8n-workflow.md) | Workflow nodes, credentials, model provider |
+| 9 | [n8n Text-to-SQL Workflow](chapter-09-n8n-workflow.md) | Workflow nodes, local model, exactness rules, setup |
 | 10 | [Real-Time Services](chapter-10-real-time-services.md) | Role of the WebSocket, connection lifecycle, messages, service manager, watchdog |
 
 ### Part V: Operations

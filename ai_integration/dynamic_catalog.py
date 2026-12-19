@@ -230,12 +230,59 @@ class SupersetDynamicCatalog:
 
         return None
 
+    def dataset_column_names(self, dataset: Dict[str, Any]) -> Set[str]:
+        """Collect column/field names from table metadata, virtual SQL, and dependent slices."""
+        cols: Set[str] = set((dataset.get("columns") or {}).keys())
+        custom_sql = str(dataset.get("custom_sql") or "")
+        if custom_sql:
+            for col in re.findall(r"\b[a-zA-Z_][a-zA-Z0-9_]*\.([a-zA-Z_][a-zA-Z0-9_]*)\b", custom_sql):
+                cols.add(col)
+            for alias in re.findall(r"\bAS\s+\"?([a-zA-Z_][a-zA-Z0-9_]*)\"?", custom_sql, re.IGNORECASE):
+                cols.add(alias)
+        ds_id = dataset.get("id")
+        if ds_id is not None:
+            for s in self.slices.values():
+                if (s.get("dataset") or {}).get("id") != ds_id:
+                    continue
+                for _, label in self.breakdown_dimensions(s):
+                    clean = re.sub(r"[^a-zA-Z0-9_]+", "_", label.strip().lower()).strip("_")
+                    if clean:
+                        cols.add(clean)
+        return cols
+
+    @staticmethod
+    def slice_filter_literals(slice_info: Dict[str, Any]) -> List[str]:
+        """Extract literal filter values embedded inside a chart's adhoc_filters."""
+        out: List[str] = []
+        for flt in slice_info.get("adhoc_filters") or []:
+            comp = flt.get("comparator")
+            if isinstance(comp, list):
+                out.extend(str(v) for v in comp if v is not None)
+            elif comp and comp != "No filter":
+                out.append(str(comp))
+            sql_expr = flt.get("sqlExpression")
+            if sql_expr:
+                out.extend(re.findall(r"'([^']+)'", str(sql_expr)))
+        return out
+
     def find_matching_slice(self, question: str, active_dashboard_id: Optional[int] = None) -> Optional[Dict[str, Any]]:
         """
-        Dynamically matches user question against charts.
-        Prioritizes the active dashboard currently being viewed, then falls back to all dashboards.
+        Dynamically matches user question against charts only when the chart covers all
+        constraints requested in the question (never dropping extra filters or row-list requests).
         """
         self.refresh()
+        try:
+            from ai_integration.schema_grounding import requests_entity_list, slice_covers_question  # type: ignore
+        except ImportError:
+            try:
+                from schema_grounding import requests_entity_list, slice_covers_question  # type: ignore
+            except ImportError:
+                requests_entity_list = None
+                slice_covers_question = None
+
+        if requests_entity_list and requests_entity_list(question):
+            return None
+
         q_clean = question.lower().strip()
         q_tokens = set(re.findall(r'\b[a-z0-9]{3,}\b', q_clean))
 
@@ -296,6 +343,8 @@ class SupersetDynamicCatalog:
                     score += 8.0 * priority_boost
 
             if score > highest_score and score >= 2.0:
+                if slice_covers_question and not slice_covers_question(question, s_info):
+                    continue
                 highest_score = score
                 best_slice = s_info
 
@@ -471,10 +520,120 @@ class SupersetDynamicCatalog:
         self.refresh()
         return [s for s in self.slices.values() if self.temporal_column(s)]
 
+    _SENSITIVE_COL_RE = re.compile(
+        r"(aadhaar|pan_number|\bpan\b|driving_licen|passport|password|passwd|secret|token|api_key|"
+        r"auth_key|salt|hash|signature|form_json|created_by|updated_by|deleted_by|"
+        r"phone|mobile|contact|email|dob|date_of_birth|address|pincode)",
+        re.IGNORECASE,
+    )
+
+    def sensitive_columns(self, dataset: Dict[str, Any]) -> Set[str]:
+        """Classify PII, credential, and audit columns dynamically from dataset metadata."""
+        cols = dataset.get("columns") or {}
+        out: Set[str] = set()
+        for col_name, info in cols.items():
+            cname = str(col_name)
+            ctype = str((info or {}).get("type") or "").upper()
+            if "JSON" in ctype or self._SENSITIVE_COL_RE.search(cname):
+                out.add(cname)
+        return out
+
+    def breakdown_dimensions(self, slice_info: Dict[str, Any]) -> List[Tuple[str, str]]:
+        """Extract all non-temporal (sql_expr, label) grouping axes defined on a Superset chart."""
+        dataset = slice_info.get("dataset") or {}
+        params = slice_info.get("params") or {}
+        raw_items: List[Any] = list(slice_info.get("groupby") or [])
+        for key in ("x_axis", "series", "columns"):
+            val = params.get(key)
+            if isinstance(val, list):
+                raw_items.extend(val)
+            elif val:
+                raw_items.append(val)
+
+        cols_meta = dataset.get("columns") or {}
+        t_col = self.temporal_column(slice_info)
+        seen_exprs: Set[str] = set()
+        dims: List[Tuple[str, str]] = []
+        for item in raw_items:
+            if isinstance(item, dict):
+                expr = item.get("sqlExpression") or item.get("column_name")
+                label = str(item.get("label") or expr or "").strip()
+            else:
+                col_name = str(item).strip()
+                if not col_name:
+                    continue
+                if (cols_meta.get(col_name) or {}).get("is_dttm"):
+                    continue
+                expr = self.column_expr(dataset, col_name)
+                label = col_name
+            if not expr:
+                continue
+            if t_col and " ".join(expr.lower().split()) == " ".join(t_col.lower().split()):
+                continue
+            norm_expr = " ".join(expr.lower().split())
+            if norm_expr not in seen_exprs:
+                seen_exprs.add(norm_expr)
+                dims.append((expr, label or expr))
+        return dims
+
+    def build_text_to_sql_context(self, active_dashboard_id: Optional[int] = None) -> Dict[str, Any]:
+        """Build dynamic schema, chart filter, and safe-column metadata for Text-to-SQL."""
+        self.refresh()
+        datasets_ctx: List[Dict[str, Any]] = []
+        blocked_cols: Set[str] = set()
+
+        for ds in self.datasets.values():
+            sens = self.sensitive_columns(ds)
+            blocked_cols |= sens
+            col_meta = ds.get("columns") or {}
+            col_names = sorted(self.dataset_column_names(ds))
+            safe_cols = [
+                {
+                    "name": c,
+                    "type": (col_meta.get(c) or {}).get("type") or "",
+                    "is_dttm": bool((col_meta.get(c) or {}).get("is_dttm")),
+                    "expression": (col_meta.get(c) or {}).get("expression"),
+                }
+                for c in col_names
+                if c not in sens
+            ]
+            # Derive db key ("org_db" / "employee_db") from connection URI
+            uri = self.db_uri_for(ds)
+            db_key = uri.rsplit("/", 1)[-1].split("?")[0] if "/" in uri else "employee_db"
+            # Collect canonical chart WHERE filters per dataset
+            chart_filters: List[Dict[str, Any]] = []
+            for s in self.slices.values():
+                if (s.get("dataset") or {}).get("id") != ds.get("id"):
+                    continue
+                conds = self.where_conditions(s)
+                if conds:
+                    chart_filters.append({
+                        "slice_name": s.get("slice_name"),
+                        "metric": self.metric_sql(s)[0],
+                        "where": conds,
+                    })
+
+            datasets_ctx.append({
+                "id": ds.get("id"),
+                "db": db_key,
+                "schema": ds.get("schema") or "public",
+                "table_name": ds.get("table_name"),
+                "from_clause": self.from_clause(ds),
+                "columns": safe_cols[:45],
+                "categorical_values": self.categorical_values(ds),
+                "chart_filters": chart_filters[:8],
+            })
+
+        return {
+            "active_dashboard_id": active_dashboard_id,
+            "datasets": datasets_ctx,
+            "blocked_columns": sorted(blocked_cols),
+        }
+
     def categorical_values(self, dataset: Dict[str, Any], max_distinct: int = 50) -> Dict[str, List[str]]:
         """Distinct values of each low-cardinality text column of a dataset (cached 10 min).
 
-        Lets agents recognise filters such as 'aided' or 'english medium' in a question
+        Skips sensitive PII/audit columns and lets agents recognise filters dynamically
         without any hardcoded vocabulary.
         """
         ds_id = dataset.get("id")
@@ -482,8 +641,10 @@ class SupersetDynamicCatalog:
         if cached and time.time() - cached[1] < 600:
             return cached[0]
         text_types = ("CHAR", "TEXT", "STRING", "VARCHAR")
+        sens = self.sensitive_columns(dataset)
         cols = [c for c, info in (dataset.get("columns") or {}).items()
-                if info.get("groupby") and not info.get("is_dttm") and any(t in info.get("type", "") for t in text_types)]
+                if c not in sens and info.get("groupby") and not info.get("is_dttm")
+                and any(t in info.get("type", "") for t in text_types)]
         values: Dict[str, List[str]] = {}
         if cols:
             src = self.from_clause(dataset)
@@ -531,24 +692,26 @@ class SupersetDynamicCatalog:
             row = cur.fetchone()
             val = int(row[0]) if row and row[0] is not None else 0
 
-            # 2. Breakdown if groupby is present
+            # 2. Breakdown if grouping dimensions are present
             breakdown: Dict[str, int] = {}
-            groupby = slice_info.get("groupby")
-            if groupby and isinstance(groupby, list) and len(groupby) > 0:
-                gb_item = groupby[0]
-                if isinstance(gb_item, dict):
-                    gb_expr = gb_item.get("sqlExpression") or gb_item.get("label") or gb_item.get("column_name")
-                else:
-                    gb_expr = str(gb_item)
-
+            dims = self.breakdown_dimensions(slice_info)
+            if dims:
+                gb_expr, _gb_label = dims[0]
                 if gb_expr:
-                    gb_sql = f"SELECT {gb_expr}, {metric_sql} FROM {from_clause}{where_str} GROUP BY 1 ORDER BY 2 DESC LIMIT 50;"
+                    gb_conds = list(where_conds) + [f"{gb_expr} IS NOT NULL"]
+                    gb_where = f" WHERE {' AND '.join(gb_conds)}"
+                    gb_sql = (
+                        f"SELECT TRIM(CAST({gb_expr} AS TEXT)), {metric_sql} "
+                        f"FROM {from_clause}{gb_where} GROUP BY 1 ORDER BY 2 DESC LIMIT 50;"
+                    )
                     try:
                         cur.execute(gb_sql)
                         for r in cur.fetchall():
-                            k_name = str(r[0]).strip() if r[0] is not None else "Unknown"
+                            k_name = str(r[0]).strip() if r[0] is not None else ""
+                            if not k_name:
+                                continue
                             k_val = int(r[1]) if r[1] is not None else 0
-                            breakdown[k_name] = k_val
+                            breakdown[k_name] = breakdown.get(k_name, 0) + k_val
                     except Exception as ge:
                         logger.warning(f"Error in dynamic groupby query: {ge}")
 
@@ -577,20 +740,25 @@ class SupersetDynamicCatalog:
 
         q_lower = question.lower()
 
-        # Check breakdown keys against question tokens
+        # Check breakdown keys against question tokens (only select a single key when exactly
+        # one key is asked for; multi-key queries like "male and female" return the full breakdown).
         if breakdown:
+            q_words = set(re.findall(r'\b[a-z0-9]+\b', q_lower))
+            matched_items: List[Tuple[str, int]] = []
             for k, num in breakdown.items():
                 k_clean = str(k).lower().strip()
                 if not k_clean:
                     continue
-                # Exact or token match for category
-                if k_clean in q_lower or (len(k_clean) > 3 and any(w == k_clean for w in re.findall(r'\b[a-z0-9]+\b', q_lower))):
-                    return num, str(k), breakdown
-                # Common synonyms with exact word boundaries to prevent 'men' matching 'government'
-                if k_clean == "female" and any(re.search(rf'\b{re.escape(w)}\b', q_lower) for w in ["female", "women", "woman"]):
-                    return num, "Female", breakdown
-                if k_clean == "male" and any(re.search(rf'\b{re.escape(w)}\b', q_lower) for w in ["male", "men", "man"]) and not re.search(r'\b(female|women|woman)\b', q_lower):
-                    return num, "Male", breakdown
+                if re.search(rf'(?<![a-z0-9]){re.escape(k_clean)}(?![a-z0-9])', q_lower) or (
+                    len(k_clean) > 3 and k_clean in q_words
+                ):
+                    matched_items.append((str(k), num))
+                elif k_clean == "female" and any(w in q_words for w in ("female", "females", "women", "woman")):
+                    matched_items.append(("Female", num))
+                elif k_clean == "male" and any(w in q_words for w in ("male", "males", "men", "man")):
+                    matched_items.append(("Male", num))
+            if len(matched_items) == 1:
+                return matched_items[0][1], matched_items[0][0], breakdown
 
         return val, slice_info.get("slice_name", ""), breakdown
 

@@ -26,6 +26,7 @@ flowchart LR
     G --> M[(Metadata DB)]
     G --> D[(Data DBs on 172.16.0.119)]
     G --> W[n8n 5678]
+    W --> O[Ollama 11434]
 ```
 
 ## 11.3 Procedure
@@ -39,7 +40,7 @@ flowchart LR
 7. Start Gunicorn manually and check `/health`.
 8. Install and enable the systemd service.
 9. Configure Nginx and obtain a certificate with Certbot.
-10. Install n8n, import the workflow and set credentials ([Chapter 9](chapter-09-n8n-workflow.md)).
+10. Install Ollama and pull `gemma2:2b` and `qwen2.5-coder:7b`; install n8n, import the workflow and set credentials ([Chapter 9](chapter-09-n8n-workflow.md)).
 11. Schedule backups.
 
 ## 11.4 Gunicorn settings
