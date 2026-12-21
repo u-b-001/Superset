@@ -35,6 +35,9 @@ class ProductionFixesTestSuite(unittest.TestCase):
         patcher = patch.object(query_pipeline, "SQL_BACKEND", "n8n_only")
         patcher.start()
         self.addCleanup(patcher.stop)
+        # database-error tests must not see answers cached by earlier tests
+        from ai_integration import chart_engine
+        chart_engine._QUERY_CACHE.clear()
 
     def test_1_production_csp_allows_wss(self):
         env = os.environ.copy()
@@ -63,6 +66,13 @@ class ProductionFixesTestSuite(unittest.TestCase):
         from ai_integration.env_loader import DatabaseQueryError
         from ai_integration import chart_engine, dynamic_router, query_pipeline
 
+        # the data catalog (charts and column values) is loaded while the database is up; only chart queries then fail
+        from ai_integration.dynamic_catalog import dynamic_catalog as _cat
+        for _ds in list(_cat.datasets.values()):
+            _cat.categorical_values(_ds)
+        chart_engine._QUERY_CACHE.clear()
+        _cat._sql_cache.clear()   # chart queries must hit the (failing) database, not a cache
+
         with patch.object(
             psycopg2,
             "connect",
@@ -76,14 +86,15 @@ class ProductionFixesTestSuite(unittest.TestCase):
                 )
 
             with self.assertRaises(DatabaseQueryError):
-                dynamic_router.resolve_query("how many female teachers are there?")
+                dynamic_router.resolve_query("how many aided schools are there?")
 
             from ai_integration.guardrails import GuardrailResult
 
             safe = GuardrailResult(True, "test", "safe", None, "stub", "model")
-            with patch.object(query_pipeline.guardrail, "evaluate", return_value=safe):
+            with patch.object(query_pipeline.guardrail, "evaluate", return_value=safe), \
+                    patch.object(query_pipeline, "call_n8n_with_retry", return_value=(-1, "n8n unreachable")):
                 res = query_pipeline.run_query_pipeline(
-                    raw_question="how many female teachers are there?",
+                    raw_question="how many aided schools are there?",
                     stats_state=query_pipeline.default_stats_state(),
                     ensure_n8n_fn=lambda *a, **kw: False,
                     n8n_max_attempts=1,

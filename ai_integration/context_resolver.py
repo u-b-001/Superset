@@ -49,6 +49,36 @@ _SECURITY_OR_GREETING_SKIP_RE = re.compile(
 )
 
 
+
+_REFERS_TO_RESULT_RE = re.compile(r"\b(them|those|these)\b(?!\s+[a-z]+s\b)", re.IGNORECASE)
+_QUESTION_FRAME_RE = re.compile(
+    r"^\s*(?:please\s+)?(?:how\s+many|number\s+of|count\s+of|total\s+number\s+of|total|list(?:\s+of)?|show(?:\s+me)?|give\s+me|"
+    r"what\s+(?:is|are)\s+the\s+(?:count|number)\s+of)\s+(?:the\s+)?",
+    re.IGNORECASE,
+)
+_EXISTENCE_RE = re.compile(r"\b(?:are|is)\s+there\b|\bdo\s+we\s+have\b|\bexist\b|\bwe\s+have\b", re.IGNORECASE)
+
+
+def _previous_subject_phrase(prev_question: str) -> str:
+    """'how many schools are there which have test word in their name' -> 'schools which have test word in their name'."""
+    text = (prev_question or "").strip().rstrip("?.! ")
+    text = _QUESTION_FRAME_RE.sub("", text, count=1)
+    text = _EXISTENCE_RE.sub(" ", text)
+    return " ".join(text.split())
+
+
+def _resolve_result_reference(question: str, prev_question: str) -> str:
+    """Rewrite 'how many of them are government schools?' using what the previous question selected.
+
+    Returns "" when the question does not refer back to earlier results."""
+    if not _REFERS_TO_RESULT_RE.search(question or ""):
+        return ""
+    phrase = _previous_subject_phrase(prev_question)
+    if len(phrase.split()) < 2:
+        return ""
+    return " ".join(_REFERS_TO_RESULT_RE.sub("the " + phrase, question, count=1).split())
+
+
 @dataclass
 class FollowupResolution:
     resolved_question: str
@@ -151,7 +181,7 @@ def _strip_conversational_lead(text: str) -> Tuple[str, bool]:
     return stripped, stripped != (text or "").strip()
 
 
-def resolve_followup_question(
+def _resolve_followup_core(
     raw_question: str,
     history: Optional[List[Dict[str, Any]]] = None,
 ) -> FollowupResolution:
@@ -169,6 +199,9 @@ def resolve_followup_question(
         return FollowupResolution(effective, original, normalized, had_lead)
 
     prev_raw = prior_users[-1]
+    referred = _resolve_result_reference(effective, prev_raw)
+    if referred:
+        return FollowupResolution(referred, original, normalized, True, prev_raw)
     prev_norm, _ = _strip_conversational_lead(normalize_with_catalog(prev_raw))
 
     subj_stems, known_stems = _dataset_subject_stems()
@@ -220,3 +253,28 @@ def resolve_followup_question(
             return FollowupResolution(cleaned, original, normalized, True, prev_raw)
 
     return FollowupResolution(effective, original, normalized, True, prev_raw)
+
+
+_ANY_FRAME_RE = re.compile(
+    r"^\s*(?:how\s+many|number\s+of|count\s+of|total|list|show|give|which|what|who|where|when|compare|break)\b|\b(?:how\s+many|count|number\s+of)\b",
+    re.IGNORECASE,
+)
+
+
+def resolve_followup_question(
+    raw_question: str,
+    history: Optional[List[Dict[str, Any]]] = None,
+) -> FollowupResolution:
+    """Resolve follow-ups; a bare 'what about X?' keeps the kind of question asked before ('how many')."""
+    res = _resolve_followup_core(raw_question, history)
+    try:
+        if (res.is_followup and res.previous_question and not _ANY_FRAME_RE.search(res.resolved_question)
+                and re.match(r"^\s*(?:and\s+)?(?:what|how)\s+about\b", res.original_question, re.IGNORECASE)):
+            m = re.match(r"^\s*(how\s+many|number\s+of|count\s+of|list|show)\b", res.previous_question, re.IGNORECASE)
+            if m:
+                frame = m.group(1).lower()
+                frame = {"number of": "how many", "count of": "how many", "show": "list"}.get(frame, frame)
+                res.resolved_question = f"{frame} {res.resolved_question.strip().rstrip('?')}".strip()
+    except Exception:
+        pass
+    return res

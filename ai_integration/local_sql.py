@@ -260,6 +260,24 @@ def _static_prefix(schema_ctx: Dict[str, Any], region: str) -> str:
     )
 
 
+def named_values(question: str) -> List[Tuple[str, str]]:
+    """(column, value) pairs the question names, matched against real dimension values
+    ("government schools" -> school_type = 'Govt School')."""
+    try:
+        try:
+            from ai_integration.agents.filter_agent import interpret  # type: ignore
+        except ImportError:
+            from agents.filter_agent import interpret  # type: ignore
+        out: List[Tuple[str, str]] = []
+        for m in interpret(question).matches:
+            col = str(m.dim.key).split("|")[-1]
+            if col and m.value is not None and (col, str(m.value)) not in out:
+                out.append((col, str(m.value)))
+        return out
+    except Exception:
+        return []
+
+
 def build_prompt(question: str, history: List[Dict[str, Any]], schema_ctx: Dict[str, Any],
                  region: str, intent: Optional[Dict[str, Any]] = None, error: str = "", prev_sql: str = "") -> str:
     hints: List[str] = []
@@ -274,6 +292,9 @@ def build_prompt(question: str, history: List[Dict[str, Any]], schema_ctx: Dict[
             "(use UPPER(TRIM(CAST(col AS TEXT))) LIKE ...; do not add unrequested status filters): "
             + "; ".join(f"'{t['pattern']}' -> {t['sql_like']}" for t in it["text_searches"])
         )
+    if it.get("named_values"):
+        hints.append("The question names these real values; filter on them exactly: " + "; ".join(
+            f"{c} = '{v}' (UPPER(TRIM(CAST({c} AS TEXT))) = '{v.upper()}')" for c, v in it["named_values"]))
     if it.get("asks_for_rows"):
         hints.append("The user wants rows, not a total: select the relevant columns, LIMIT 100.")
     if it.get("kind") == "breakdown":
@@ -393,6 +414,8 @@ def answer_with_local_sql(
     Raises LocalSQLUnavailable if the model is down, DatabaseQueryError if the database fails twice."""
     t0 = time.time()
     search_terms = _search_terms_from_intent(intent)
+    named = named_values(question)
+    intent = dict(intent or {}, named_values=named)
     error, prev_sql = "", ""
     attempts = 3
     for attempt in range(1, attempts + 1):
@@ -407,6 +430,11 @@ def answer_with_local_sql(
         sql, bad_values = normalize_predicates(sql, schema_ctx)
         if bad_values:
             error, prev_sql = bad_values, sql
+            continue
+        missing = [f"{c} = '{v}'" for c, v in named if v.upper() not in sql.upper()]
+        if missing:
+            error, prev_sql = ("The question names " + ", ".join(missing)
+                               + " but the SQL does not filter on it; use exactly that value."), sql
             continue
         relaxed_used = any(
             base_filters_info(ds, search_terms=search_terms)[1]
@@ -449,6 +477,8 @@ def answer_via_n8n(
 
     Returns (status, json text) in the n8n response shape. A non-200 status means n8n itself is unavailable."""
     rules = n8n_rules(schema_ctx, intent=intent)
+    named = named_values(question)
+    intent = dict(intent or {}, named_values=named)
     error, prev_sql = "", ""
     attempts = 3
     for attempt in range(1, attempts + 1):
@@ -472,6 +502,10 @@ def answer_via_n8n(
             continue
         sql = str(data["sql"])
         ok, why = validate_fn(sql)
+        missing = [f"{c} = '{v}'" for c, v in named if v.upper() not in sql.upper()]
+        if ok and missing:
+            ok, why = False, ("The question names " + ", ".join(missing)
+                              + " but the SQL does not filter on it; use exactly that value.")
         if ok and verify_fn:
             why = verify_fn(sql) or ""
             ok = not why

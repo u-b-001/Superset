@@ -532,6 +532,9 @@ def call_sql_backend(
     SQL_BACKEND=local: the direct local path first, n8n as the fallback.
     SQL_BACKEND=n8n_only: n8n only (no fallback)."""
     schema_ctx = _build_n8n_schema_payload(dashboard_context)
+    if not schema_ctx.get("datasets") or not any((ds.get("categorical_values") or {}) for ds in schema_ctx["datasets"]):
+        # Without the catalog there are no real column values to check a generated query against.
+        return (-1, "The data catalog could not be loaded, so a SQL query cannot be verified.")
     blocked: List[str] = [str(c) for c in schema_ctx.get("blocked_columns") or []]
     table_dbs: Dict[str, str] = {
         str(ds.get("table_name") or "").strip().lower(): str(ds.get("db") or "")

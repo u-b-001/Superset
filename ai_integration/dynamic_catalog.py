@@ -657,7 +657,8 @@ class SupersetDynamicCatalog:
             for col, val in rows:
                 values.setdefault(col, []).append(val)
             values = {c: v for c, v in values.items() if len(v) <= max_distinct}
-        self._values_cache[ds_id] = (values, time.time())
+        if values or not cols:   # an empty result for real columns means the query failed: do not remember it
+            self._values_cache[ds_id] = (values, time.time())
         return values
 
     def execute_slice_query(self, slice_info: Dict[str, Any]) -> Tuple[Optional[int], Dict[str, int]]:
