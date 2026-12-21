@@ -166,7 +166,13 @@ def resolve_query(question: str, raw_numeric: Optional[int] = None,
             logger.info(f"[router] {question!r} -> compare ({compared.get('filter_tag')})")
             return compared
 
-    # 3. Domain & Catalog fallbacks
+    # 3. Scalar KPI / fallback routes cannot answer ranking or average questions.
+    intent = ctx.scratch.get("intent")
+    if intent and intent.kind in ("ranking", "average"):
+        logger.info(f"[router] {question!r} -> intent={intent.kind!r} unanswered by primary agents; skipping KPI fallbacks")
+        return None
+
+    # 4. Domain & Catalog fallbacks
     return _run_pool(ctx, FALLBACK_AGENTS, log_miss=True)
 
 

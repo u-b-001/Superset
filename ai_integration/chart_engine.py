@@ -317,6 +317,17 @@ def align_query_to_charts(question: str, raw_numeric: Optional[int] = None, dash
     if requests_entity_list and requests_entity_list(q_lower):
         return None
 
+    # Scalar KPI / legacy routes cannot answer ranking or average questions.
+    try:
+        try:
+            from ai_integration.question_intent import analyze_intent  # type: ignore
+        except ImportError:
+            from question_intent import analyze_intent  # type: ignore
+        if analyze_intent(q_norm).kind in ("ranking", "average"):
+            return None
+    except Exception:
+        pass
+
     if analyze_question_coverage and get_schema_index and stems_of:
         cov = analyze_question_coverage(q_norm)
         idx_cap = get_schema_index()

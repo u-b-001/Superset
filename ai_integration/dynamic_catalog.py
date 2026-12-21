@@ -283,6 +283,17 @@ class SupersetDynamicCatalog:
         if requests_entity_list and requests_entity_list(question):
             return None
 
+        # Scalar KPI / pie slices cannot answer ranking or average questions.
+        try:
+            try:
+                from ai_integration.question_intent import analyze_intent  # type: ignore
+            except ImportError:
+                from question_intent import analyze_intent  # type: ignore
+            if analyze_intent(question).kind in ("ranking", "average"):
+                return None
+        except Exception:
+            pass
+
         q_clean = question.lower().strip()
         q_tokens = set(re.findall(r'\b[a-z0-9]{3,}\b', q_clean))
 

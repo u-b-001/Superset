@@ -554,6 +554,112 @@ class ProductionFixesTestSuite(unittest.TestCase):
         )
         self.assertTrue(ok_single)
 
+    def test_16_ranking_disambiguation_and_no_kpi_fallback(self):
+        from ai_integration import chart_engine, dynamic_router, schema_grounding
+        from ai_integration.agents import filter_agent as fa
+        from ai_integration.dynamic_catalog import dynamic_catalog
+
+        dynamic_catalog.refresh()
+
+        def _fake_cat(ds, max_distinct=50):
+            tbl = (ds.get("table_name") or "").lower()
+            if tbl == "employees":
+                return {
+                    "gender": ["FEMALE", "MALE", "TRANSGENDER"],
+                    "social_category": ["GENERAL", "OBC", "ST", "SC"],
+                    "employee_type": ["TEACHING STAFF", "NON-TEACHING STAFF", "VOCATIONAL TEACHER"],
+                }
+            if tbl == "schools":
+                return {
+                    "school_type": ["Govt School", "Aided School", "Unaided School", "Private School"],
+                    "school_management_type": ["State Govt", "Society", "Trust", "Privately Managed"],
+                    "school_level": ["Primary", "Secondary", "Higher Secondary"],
+                }
+            return {}
+
+        seen_sql = []
+
+        def _fake_run_sql(ds, sql, ttl=60.0, raise_on_error=False):
+            seen_sql.append(sql)
+            low = sql.lower()
+            if "distinct cast(" in low:
+                if "school_level" in low:
+                    return [("Primary",), ("Secondary",), ("Higher Secondary",)]
+                if "school_type" in low:
+                    return [("Govt School",), ("Aided School",), ("Unaided School",), ("Private School",)]
+                if "school_management_type" in low:
+                    return [("State Govt",), ("Society",), ("Trust",), ("Privately Managed",)]
+                if "gender" in low:
+                    return [("FEMALE",), ("MALE",), ("TRANSGENDER",)]
+                if "employee_type" in low:
+                    return [("TEACHING STAFF",), ("NON-TEACHING STAFF",), ("VOCATIONAL TEACHER",)]
+                return []
+            if "order by 2 asc" in low:
+                return [("SCHOOL T1", 1), ("SCHOOL T2", 1), ("SCHOOL T3", 1),
+                        ("SCHOOL T4", 1), ("SCHOOL T5", 1), ("SCHOOL T6", 1), ("SCHOOL T7", 1)]
+            if "group by 1 order by 2 desc" in low:
+                return [("ALPHA HIGHER SECONDARY", 142), ("BETA HIGH SCHOOL", 118), ("GAMMA SCHOOL", 97), ("DELTA SCHOOL", 84)]
+            return []
+
+        schema_grounding._index.built_for = -1.0
+        fa._index.built_for = -1.0
+        try:
+            with patch.object(dynamic_catalog, "categorical_values", side_effect=_fake_cat), \
+                 patch.object(dynamic_catalog, "run_sql", side_effect=_fake_run_sql):
+                schema_grounding._index.built_for = -1.0
+                fa._index.built_for = -1.0
+
+                res_max = dynamic_router.resolve_query("which school has the maximum or highest number of employees")
+                self.assertIsNotNone(res_max)
+                self.assertEqual(res_max["agent"], "ranking")
+                self.assertEqual(res_max["slice_id"], 25)
+                self.assertEqual(res_max["numeric_value"], 142)
+                self.assertIn("ALPHA HIGHER SECONDARY", res_max["auth_text"])
+                self.assertNotIn("Total Employees", res_max["title"])
+                self.assertIn("TRIM(CAST(UPPER(associated_school) AS TEXT)) <> ''", res_max["sql"])
+                self.assertIn("ORDER BY 2 DESC", res_max["sql"])
+
+                # Lowest with >5 tied leaders caps displayed names cleanly
+                res_min = dynamic_router.resolve_query("which school has the lowest number of employees")
+                self.assertIsNotNone(res_min)
+                self.assertEqual(res_min["agent"], "ranking")
+                self.assertIn("ORDER BY 2 ASC", res_min["sql"])
+                self.assertIn("and 2 other(s)", res_min["auth_text"])
+
+                # Top-N phrasing returns ranked bullet list and comparison chips
+                res_top3 = dynamic_router.resolve_query("top 3 schools by employees")
+                self.assertIsNotNone(res_top3)
+                self.assertEqual(res_top3["agent"], "ranking")
+                self.assertEqual(res_top3["slice_id"], 25)
+                self.assertEqual(len(res_top3["comparison"]), 3)
+                self.assertIn("1. **ALPHA HIGHER SECONDARY**", res_top3["auth_text"])
+                self.assertIn("3. **GAMMA SCHOOL**", res_top3["auth_text"])
+
+                # Existing rankings continue to pick their exact dimensions
+                for q_rank, want_dim in (
+                    ("which school type has most primary schools", "school_type"),
+                    ("which management type has the most aided schools", "school_management_type"),
+                    ("which gender has the most employees", "gender"),
+                    ("which designation has the most teachers", "Teacher Designation"),
+                    ("which school has the most female employees", "Associated School"),
+                ):
+                    plan = fa.RankingAgent()._make_plan(dynamic_router.build_context(q_rank))
+                    self.assertIsNotNone(plan, f"Expected ranking plan for {q_rank!r}")
+                    self.assertEqual(plan["dim"].label, want_dim, q_rank)
+
+                # "teachers" subset is not dropped onto Gender Distribution (all employees)
+                self.assertIsNone(fa.RankingAgent()._make_plan(dynamic_router.build_context("which gender has the most teachers")))
+                self.assertIsNone(dynamic_router.resolve_query("which gender has the most teachers"))
+
+                # If RankingAgent declines, NO fallback agent / slice / chart_engine may return Total Employees
+                with patch.object(fa.RankingAgent, "handle", return_value=None):
+                    self.assertIsNone(dynamic_router.resolve_query("which school has the maximum or highest number of employees"))
+                self.assertIsNone(dynamic_catalog.find_matching_slice("which school has the maximum or highest number of employees"))
+                self.assertIsNone(chart_engine.align_query_to_charts("which school has the maximum or highest number of employees"))
+        finally:
+            schema_grounding._index.built_for = -1.0
+            fa._index.built_for = -1.0
+
     def test_14_n8n_out_of_scope_handling(self):
         from ai_integration import query_pipeline
         from ai_integration.guardrails import GuardrailResult

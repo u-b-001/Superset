@@ -550,7 +550,7 @@ def _group_phrase(lower: str) -> Set[str]:
     for i, w in enumerate(toks):
         if w in _ASKERS:
             rest = toks[i + 1:]
-            while rest and rest[0] in _PHRASE_LEAD:
+            while rest and (rest[0] in _PHRASE_LEAD or rest[0].isdigit()):
                 rest = rest[1:]
             phrase = []
             for t in rest:
@@ -560,6 +560,29 @@ def _group_phrase(lower: str) -> Set[str]:
             if phrase:
                 return content_stems(" ".join(phrase))
     return set()
+
+
+_TOP_N_RE = re.compile(r"\b(?:top|bottom|first|last|which)\s+(\d{1,2})\b", re.IGNORECASE)
+_TOP_BOTTOM_PHRASE_RE = re.compile(
+    r"\b(?:top|bottom)\s+(?:\d{1,2}\s+)?([a-z][a-z0-9\s]{0,35}?)"
+    r"(?:\s+(?:by|with|in|of|for|having|sorted|ranked|ordered|based)\b|[?,.;:!]|$)",
+    re.IGNORECASE,
+)
+
+
+def _ranking_phrase_and_limit(lower: str) -> Tuple[Set[str], int]:
+    """Return (target_dimension_stems, top_n) using English ranking grammar only."""
+    m_num = _TOP_N_RE.search(lower)
+    top_n = max(1, min(int(m_num.group(1)), 50)) if m_num else 1
+    phrase = _group_phrase(lower)
+    if phrase:
+        return phrase, top_n
+    m_tb = _TOP_BOTTOM_PHRASE_RE.search(lower)
+    if m_tb:
+        st = content_stems(m_tb.group(1))
+        if st:
+            return st, top_n
+    return set(), top_n
 
 
 class RankingAgent(BaseAgent):
@@ -582,12 +605,22 @@ class RankingAgent(BaseAgent):
         catalog.refresh()
         idx = _build_index()
         q = content_stems(ctx.text)
-        phrase = _group_phrase(ctx.lower) or q
+        extracted_phrase, top_n = _ranking_phrase_and_limit(ctx.lower)
+        phrase = extracted_phrase or q
+        measured = q - phrase
         subjects = idx.record_subjects
 
-        # The dimension to rank: a charted one whose name the "which …" phrase gives
-        # ("which school type" -> school type; "which school" -> associated school). Ties go to
-        # the dimension whose dataset the rest of the question is about ("… the most staff").
+        # Cache chart-title stems per dataset (ignoring unrelated boolean column names like *_verified).
+        ds_slice_stems_map: Dict[Any, Set[str]] = {}
+        for s in catalog.slices.values():
+            s_ds_id = (s.get("dataset") or {}).get("id")
+            if s_ds_id is not None:
+                ds_slice_stems_map.setdefault(s_ds_id, set()).update(stems_of([s.get("slice_name")]) - subjects)
+
+        # The dimension to rank: a charted one whose name the target phrase gives
+        # ("which school type" -> school type; "which school" -> associated school).
+        # Ties break by matching the counted dataset's own table name and chart titles
+        # against the measured clause (e.g. "employees" -> employees dataset, not schools).
         scored = []
         for d in idx.dims:
             if not d.charts:
@@ -597,8 +630,16 @@ class RankingAgent(BaseAgent):
             if not ((own & phrase) or (phrase and phrase <= name_words)):
                 continue
             ds_id = d.dataset.get("id")
-            about = len(q & (idx.structure.get(ds_id, set()) | idx.value_words.get(ds_id, set())))
-            scored.append(((bool(own) and own <= phrase, len(name_words & q), about), d))
+            exact_own = bool(own) and own <= phrase
+            phrase_hit = len(name_words & phrase)
+            subject_match = int(bool(measured & idx.subject.get(ds_id, set())))
+            ds_slice_hit = len(measured & ds_slice_stems_map.get(ds_id, set()))
+            dim_slice_stems = stems_of(c.get("slice_name") for c in d.charts) - subjects
+            dim_slice_hit = len(measured & dim_slice_stems)
+            scored.append((
+                (exact_own, phrase_hit, subject_match, ds_slice_hit, dim_slice_hit, len(name_words & q)),
+                d,
+            ))
         if not scored:
             return None
         scored.sort(key=lambda s: s[0], reverse=True)
@@ -634,7 +675,7 @@ class RankingAgent(BaseAgent):
         if not slice_covers_question(ctx.text, charts[0], extra_covered_stems=combined_stems):
             ctx.scratch["needs_sql"] = "question contains additional constraints not covered by chart"
             return None
-        return {"dim": dim, "groups": groups, "charts": charts, "descending": most}
+        return {"dim": dim, "groups": groups, "charts": charts, "descending": most, "top_n": top_n}
 
     def score(self, ctx: QueryContext) -> float:
         return 0.85 if self._plan(ctx) else 0.0
@@ -644,15 +685,17 @@ class RankingAgent(BaseAgent):
         if not plan:
             return None
         dim, groups, charts, descending = plan["dim"], plan["groups"], plan["charts"], plan["descending"]
+        top_n: int = int(plan.get("top_n") or 1)
         chart = next((c for c in charts if dim.key in _chart_dims(c)), charts[0])
         ds = chart.get("dataset") or {}
         metric, _, _ = catalog.metric_sql(chart)
         base = list(dict.fromkeys(c for ch in charts for c in catalog.where_conditions(ch)))
         picked, tag_parts, labels = _value_conditions(groups)
 
+        non_empty = f"TRIM(CAST({dim.expr} AS TEXT)) <> ''"
         sql = " ".join(
-            f"SELECT CAST({dim.expr} AS TEXT), {metric} FROM {catalog.from_clause(ds)}"
-            f"{_where(base + picked + [f'{dim.expr} IS NOT NULL'])} "
+            f"SELECT TRIM(CAST({dim.expr} AS TEXT)), {metric} FROM {catalog.from_clause(ds)}"
+            f"{_where(base + picked + [f'{dim.expr} IS NOT NULL', non_empty])} "
             f"GROUP BY 1 ORDER BY 2 {'DESC' if descending else 'ASC'};".split())
         rows = catalog.run_sql(ds, sql, raise_on_error=True) or []
         ranked = [(str(g).strip(), int(v or 0)) for g, v in rows if g is not None and str(g).strip()]
@@ -661,17 +704,56 @@ class RankingAgent(BaseAgent):
         total = sum(v for _, v in ranked)
         top_value = ranked[0][1]
         leaders = [g for g, v in ranked if v == top_value]
-        leader = " and ".join(leaders)
+        if len(leaders) > 5:
+            leader = f"{', '.join(leaders[:5])} and {len(leaders) - 5} other(s)"
+        else:
+            leader = " and ".join(leaders)
 
         subject = (ds.get("table_name") or "records").replace("_", " ")
+        dim_pretty = dim.label.replace("_", " ").strip()
         scope = f" with {' and '.join(labels)}" if labels else ""
         word = "most" if descending else "fewest"
+        name, source = _source(charts)
+
+        if top_n > 1:
+            shown_rows = ranked[:top_n]
+            direction_label = "Top" if descending else "Bottom"
+            lines = [
+                f"{i}. **{g}**: **{v:,}**" + (f" ({v / total * 100:.1f}%)" if total else "")
+                for i, (g, v) in enumerate(shown_rows, 1)
+            ]
+            text = (
+                f"{direction_label} {len(shown_rows)} by {dim_pretty} for {subject}{scope} "
+                f"(from {source}):\n" + "\n".join(lines)
+            )
+            tag = " - ".join([f"{direction_label} {len(shown_rows)} {dim_pretty.title()}"] + tag_parts)
+            comparison = [
+                {"label": g, "value": v, "pct": round(v / total * 100, 1) if total else 0.0}
+                for g, v in shown_rows
+            ]
+            logger.info(f"[ranking] {ctx.raw!r} -> {tag} on {name!r} (top={top_value})")
+            return {
+                "title": name,
+                "value": f"{top_value:,}",
+                "numeric_value": top_value,
+                "category": name,
+                "target_kpi": f"slice_{chart.get('slice_id')}",
+                "filter_tag": tag,
+                "matched_slices": {g: v for g, v in ranked[:max(10, top_n)]},
+                "comparison": comparison,
+                "auth_text": text,
+                "sql": sql,
+                "slice_id": chart.get("slice_id"),
+                "dashboard_id": chart.get("dashboard_id"),
+                "db": catalog.db_label_for(ds),
+                "intent_summary": f"{direction_label} {len(shown_rows)} {dim_pretty} by {subject}{scope}.",
+            }
+
         pct = f" ({top_value / total * 100:.1f}% of {total:,})" if total else ""
         others = [f"{g} ({v:,})" for g, v in ranked[len(leaders):len(leaders) + 3]]
-        name, source = _source(charts)
         text = (f"**{leader}** {'have' if len(leaders) > 1 else 'has'} the {word} {subject}{scope}: "
                 f"**{top_value:,}**{pct}." + (f" Next: {', '.join(others)}." if others else "")
-                + f" (By {dim.label.replace('_', ' ')}, from {source}.)")
+                + f" (By {dim_pretty}, from {source}.)")
         tag = " - ".join([leader] + tag_parts)
         logger.info(f"[ranking] {ctx.raw!r} -> {tag} on {name!r} = {top_value}")
         return {
@@ -687,7 +769,7 @@ class RankingAgent(BaseAgent):
             "slice_id": chart.get("slice_id"),
             "dashboard_id": chart.get("dashboard_id"),
             "db": catalog.db_label_for(ds),
-            "intent_summary": f"{dim.label.replace('_', ' ').title()} with the {word} {subject}{scope}.",
+            "intent_summary": f"{dim_pretty.title()} with the {word} {subject}{scope}.",
         }
 
 
