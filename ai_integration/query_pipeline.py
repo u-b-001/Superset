@@ -88,13 +88,14 @@ except ImportError:
         resolve_followup_question = None
 
 try:
-    from ai_integration.schema_grounding import format_capabilities_summary  # type: ignore
+    from ai_integration.schema_grounding import format_capabilities_summary, numeric_constraints_match_chart_buckets  # type: ignore
 except ImportError:
     try:
-        from schema_grounding import format_capabilities_summary  # type: ignore
+        from schema_grounding import format_capabilities_summary, numeric_constraints_match_chart_buckets  # type: ignore
     except ImportError:
         def format_capabilities_summary(missing_terms: Optional[List[str]] = None) -> str:
             return "Sorry, I can't answer that because those fields are not available in these dashboard datasets."
+        numeric_constraints_match_chart_buckets = None
 
 try:
     from ai_integration.question_intent import (  # type: ignore
@@ -553,7 +554,10 @@ def call_sql_backend(
             validate_fn=validate, verify_fn=verify,
         )
 
+    local_unavailable_reason: Optional[str] = None
+
     def direct_local() -> Optional[Tuple[int, str]]:
+        nonlocal local_unavailable_reason
         try:
             out = local_sql.answer_with_local_sql(
                 question, history, schema_ctx, coverage_label(), intent,
@@ -562,21 +566,35 @@ def call_sql_backend(
             )
             return (200, json.dumps(out, default=str))
         except local_sql.LocalSQLUnavailable as ex:
+            local_unavailable_reason = str(ex)
             logger.warning(f"Local SQL model unavailable ({ex})")
         except DatabaseQueryError as ex:
             return (200, json.dumps({"answer": "", "sql": "", "db_error": str(ex)}))
         return None
 
+    def _unreachable_result(n8n_status: int, n8n_text: str) -> Tuple[int, str]:
+        if local_unavailable_reason:
+            return (
+                -2,
+                f"Local SQL model (Ollama) is not reachable at {local_sql.OLLAMA_URL}. "
+                f"Please start Ollama ('ollama serve') and ensure model '{local_sql.MODEL}' is installed. "
+                f"(Details: n8n replied '{str(n8n_text)[:120]}'; Ollama error: {local_unavailable_reason[:160]})",
+            )
+        return n8n_status, n8n_text
+
     if SQL_BACKEND == "local":
         got = direct_local()
-        return got if got is not None else via_n8n()
+        if got is not None:
+            return got
+        status, text = via_n8n()
+        return (status, text) if status == 200 else _unreachable_result(status, text)
 
     status, text = via_n8n()
     if status == 200 or SQL_BACKEND == "n8n_only":
         return status, text
     logger.warning(f"n8n SQL path unavailable (status {status}: {str(text)[:120]}); using the direct local model")
     got = direct_local()
-    return got if got is not None else (status, text)
+    return got if got is not None else _unreachable_result(status, text)
 
 
 def _record_stats(stats_state: Dict[str, Any], extracted_metric: Dict[str, Any], total_time: float) -> None:
@@ -742,9 +760,18 @@ def run_query_pipeline(
     # ("schools in Margao"). The chart agents would ignore such a filter and return the
     # overall total, so the question goes to text-to-SQL instead.
     adhoc_terms = guard_info.get("adhoc_terms") or []
-    # A numeric limit ("more than 10") or a negation ("not male") cannot be applied by a chart, so
-    # those questions are also answered by text-to-SQL, and the SQL is checked afterwards.
-    use_chart_agents = not adhoc_terms and not question_intent.needs_sql_filter and not question_intent.asks_for_rows
+    # A numeric limit ("more than 10") or a negation ("not male") cannot be applied by a chart
+    # unless every numeric limit matches an exact live chart bucket (e.g. a CASE range bucket).
+    bucket_covered = bool(
+        question_intent.numeric
+        and numeric_constraints_match_chart_buckets
+        and numeric_constraints_match_chart_buckets(question, question_intent)
+    )
+    use_chart_agents = (
+        not adhoc_terms
+        and not question_intent.asks_for_rows
+        and (not question_intent.needs_sql_filter or bucket_covered)
+    )
 
     # Step 2: Deterministic Subagent / Chart-Aligned SQL Resolution
     _emit_step(on_step, {
@@ -830,6 +857,20 @@ def run_query_pipeline(
         logger.warning(f"n8n query returned status {status_code}: {resp_content}.")
         if db_error_detail:
             return _db_error_result(question, guard_info, total_time)
+
+        if status_code == -2:
+            return {
+                "status_code": 200,
+                "should_broadcast": False,
+                "payload": {
+                    "type": "chat_response",
+                    "question": question,
+                    "answer": resp_content,
+                    "guardrail": guard_info,
+                    "total_latency_ms": total_time,
+                    "timestamp": time.time(),
+                },
+            }
 
         if status_code == -1:
             return {

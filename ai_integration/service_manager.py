@@ -178,7 +178,7 @@ def kill_process_on_port(port: int) -> bool:
                         pids.add(int(pid_str))
             for pid in pids:
                 logger.info(f"Terminating stale process {pid} on port {port}")
-                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True)
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
                 killed = True
         except Exception:
             pass
@@ -234,15 +234,30 @@ def find_n8n_command() -> List[str]:
     return ["n8n", "start"]
 
 
+def _wait_for_port_free(port: int, timeout: float = 5.0) -> bool:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if not is_port_open("127.0.0.1", port, timeout=0.3):
+            return True
+        time.sleep(0.25)
+    return not is_port_open("127.0.0.1", port, timeout=0.3)
+
+
 def start_n8n_process(force_restart: bool = False) -> Optional[subprocess.Popen[Any]]:
     """Starts n8n in a detached, persistent background process with log redirection."""
-    if not force_restart and is_n8n_http_ready():
-        logger.info(f"n8n is already active and responding on port {N8N_PORT}.")
-        return None
+    if not force_restart:
+        if is_n8n_http_ready():
+            logger.info(f"n8n is already active and responding on port {N8N_PORT}.")
+            return None
+        if is_port_open("127.0.0.1", N8N_PORT, timeout=0.5):
+            logger.info(f"n8n port {N8N_PORT} is already bound (starting or busy); skipping duplicate launch.")
+            return None
 
     if force_restart:
         kill_process_on_port(N8N_PORT)
-        time.sleep(0.6)
+        if not _wait_for_port_free(N8N_PORT, timeout=5.0):
+            logger.warning(f"n8n port {N8N_PORT} is still bound after terminate attempt; skipping duplicate launch.")
+            return None
 
     cmd = find_n8n_command()
     logger.info(f"Launching n8n service: {' '.join(cmd)}")
@@ -312,7 +327,9 @@ def start_websocket_process(force_restart: bool = False) -> Optional[subprocess.
 
     if force_restart:
         kill_process_on_port(WS_PORT)
-        time.sleep(0.6)
+        if not _wait_for_port_free(WS_PORT, timeout=5.0):
+            logger.warning(f"WebSocket port {WS_PORT} is still bound after terminate attempt; skipping duplicate launch.")
+            return None
 
     if not WS_SCRIPT.exists():
         logger.error(f"WebSocket server script not found at {WS_SCRIPT}")
@@ -457,22 +474,37 @@ def start_service_watchdog(interval: float = 5.0) -> None:
 
         def _watchdog_loop():
             logger.info(f"Service Watchdog started (polling every {interval}s)")
+            n8n_failures = 0
+            ws_failures = 0
             while _watchdog_running:
                 try:
                     time.sleep(interval)
-                    if not is_websocket_ready(timeout=0.8):
-                        with _service_process_lock():
-                            if not is_websocket_ready(timeout=0.8):
-                                logger.warning("Watchdog: WebSocket server not responding on port 5001. Auto-reviving...")
-                                start_websocket_process(force_restart=True)
-                                wait_for_websocket(timeout=10.0)
+                    if is_websocket_ready(timeout=0.8):
+                        ws_failures = 0
+                    else:
+                        ws_failures += 1
+                        if ws_failures >= 2:
+                            with _service_process_lock():
+                                if not is_websocket_ready(timeout=0.8):
+                                    logger.warning("Watchdog: WebSocket server not responding on port 5001. Auto-reviving...")
+                                    start_websocket_process(force_restart=True)
+                                    wait_for_websocket(timeout=10.0)
+                                ws_failures = 0
 
-                    if not is_n8n_http_ready(timeout=1.5):
-                        with _service_process_lock():
-                            if not is_n8n_http_ready(timeout=1.5):
-                                logger.warning("Watchdog: n8n service not responding on port 5678. Auto-reviving...")
-                                start_n8n_process(force_restart=True)
-                                wait_for_n8n(timeout=30.0)
+                    if is_n8n_http_ready(timeout=3.0):
+                        n8n_failures = 0
+                    else:
+                        n8n_port_busy = is_port_open("127.0.0.1", N8N_PORT, timeout=0.5)
+                        n8n_failures += 1
+                        # Require 3 consecutive failures when the port is bound so busy startups never trigger duplicate launches.
+                        threshold = 3 if n8n_port_busy else 2
+                        if n8n_failures >= threshold:
+                            with _service_process_lock():
+                                if not is_n8n_http_ready(timeout=3.0):
+                                    logger.warning("Watchdog: n8n service not responding on port 5678. Auto-reviving...")
+                                    start_n8n_process(force_restart=True)
+                                    wait_for_n8n(timeout=30.0)
+                                n8n_failures = 0
                 except Exception as ex:
                     logger.debug(f"Watchdog loop exception: {ex}")
 

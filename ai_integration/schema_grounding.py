@@ -62,6 +62,8 @@ _QUERY_GRAMMAR_WORDS: FrozenSet[str] = frozenset({
     "start", "starts", "starting", "end", "ends", "ending", "begin", "begins", "beginning",
     "match", "matches", "matching", "containing", "keyword", "keywords", "pattern",
     "spelled", "spelling",
+    "same", "balanced", "evenly", "exceed", "exceeds", "exceeding", "outnumber",
+    "outnumbers", "twice", "double", "triple", "half", "tied", "tie",
 })
 
 _QUERY_GRAMMAR_STEMS: FrozenSet[str] = frozenset({stem(w) for w in _QUERY_GRAMMAR_WORDS})
@@ -92,6 +94,24 @@ def requests_entity_list(question: str) -> bool:
     return bool(_ENTITY_LIST_RE.search(q))
 
 
+_RANGE_BUCKET_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*(?:-|–|—|\bto\b)\s*(\d+(?:\.\d+)?)(?!\d)", re.IGNORECASE)
+_PLUS_BUCKET_RE = re.compile(r"(?<!\d)(\d+(?:\.\d+)?)\s*\+")
+_SQL_THEN_LIT_RE = re.compile(r"\b(?:THEN|ELSE)\s+'([^']+)'", re.IGNORECASE)
+
+
+def _parse_numeric_bucket(label: str) -> Optional[Tuple[str, float, Optional[float]]]:
+    """Parse a numeric range bucket from a live chart dimension label (e.g. '0-5', '20+')."""
+    txt = str(label or "")
+    m = _RANGE_BUCKET_RE.search(txt)
+    if m:
+        lo, hi = sorted((float(m.group(1)), float(m.group(2))))
+        return ("between", lo, hi)
+    mp = _PLUS_BUCKET_RE.search(txt)
+    if mp:
+        return (">", float(mp.group(1)), None)
+    return None
+
+
 @dataclass
 class SchemaCapabilityIndex:
     built_for: float = -1.0
@@ -103,6 +123,7 @@ class SchemaCapabilityIndex:
     value_stems: Set[str] = field(default_factory=set)
     db_values_loaded: bool = False
     slice_stems_by_id: Dict[int, Set[str]] = field(default_factory=dict)
+    chart_numeric_buckets: Dict[Tuple[str, float, Optional[float]], Set[str]] = field(default_factory=dict)
 
     @property
     def all_known_stems(self) -> Set[str]:
@@ -194,9 +215,20 @@ def get_schema_index() -> SchemaCapabilityIndex:
             if label in sens:
                 continue
             s_stems |= stems_of([label, expr])
+            dim_stems = stems_of([label]) - {stem("bucket")}
+            bucket_labels: List[str] = []
             for c_name, c_vals in cat_map.items():
                 if c_name.lower() == label.lower() or c_name.lower() in expr.lower():
                     s_stems |= stems_of(c_vals)
+                    bucket_labels.extend(str(v) for v in c_vals if v is not None)
+            # Also extract numeric range labels from Superset CASE/calculated expressions
+            if expr and re.search(r"\bCASE\b", expr, re.IGNORECASE):
+                bucket_labels.extend(_SQL_THEN_LIT_RE.findall(expr))
+            if dim_stems and bucket_labels:
+                for b_lbl in bucket_labels:
+                    parsed = _parse_numeric_bucket(b_lbl)
+                    if parsed is not None:
+                        idx.chart_numeric_buckets.setdefault(parsed, set()).update(dim_stems)
         if hasattr(catalog, "slice_filter_literals"):
             lits = catalog.slice_filter_literals(s)
             s_stems |= stems_of(lits)
@@ -330,6 +362,25 @@ def analyze_question_coverage(
         requests_list=requests_entity_list(question),
         db_values_loaded=idx.db_values_loaded,
     )
+
+
+def numeric_constraints_match_chart_buckets(question: str, intent: Any) -> bool:
+    """True when ALL numeric limits in `intent` match exact live chart range buckets."""
+    if not intent or not getattr(intent, "numeric", None):
+        return False
+    if getattr(intent, "negations", None) or getattr(intent, "asks_for_rows", False) or getattr(intent, "text_searches", None) or getattr(intent, "group_condition", ""):
+        return False
+    idx = get_schema_index()
+    if not idx.chart_numeric_buckets:
+        return False
+    q_stems = content_stems(question or "")
+    for c in intent.numeric:
+        hi = float(c.value_hi) if c.value_hi is not None else None
+        key = (str(c.op), float(c.value), hi)
+        dim_stems = idx.chart_numeric_buckets.get(key)
+        if not dim_stems or not (q_stems & dim_stems):
+            return False
+    return True
 
 
 def slice_covers_question(

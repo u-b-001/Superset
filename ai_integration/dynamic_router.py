@@ -113,15 +113,16 @@ def resolve_query(question: str, raw_numeric: Optional[int] = None,
     ctx = build_context(question, raw_numeric, dashboard_context, today, history=history)
 
     try:
-        from ai_integration.schema_grounding import analyze_question_coverage  # type: ignore
+        from ai_integration.schema_grounding import analyze_question_coverage, numeric_constraints_match_chart_buckets  # type: ignore
     except ImportError:
         try:
-            from schema_grounding import analyze_question_coverage  # type: ignore
+            from schema_grounding import analyze_question_coverage, numeric_constraints_match_chart_buckets  # type: ignore
         except ImportError:
             analyze_question_coverage = None
+            numeric_constraints_match_chart_buckets = None
 
-    # Shape of the question: rows, numeric limits and negations cannot be answered by a chart
-    # number (it would silently drop the limit or flip the meaning), so they go to SQL.
+    # Shape of the question: rows, negations, text searches, and non-bucket numeric limits
+    # cannot be answered by a chart number, so they go to SQL. Exact live chart buckets stay on charts.
     try:
         try:
             from ai_integration.question_intent import analyze_intent  # type: ignore
@@ -129,7 +130,12 @@ def resolve_query(question: str, raw_numeric: Optional[int] = None,
             from question_intent import analyze_intent  # type: ignore
         intent = analyze_intent(ctx.text)
         ctx.scratch["intent"] = intent
-        if intent.asks_for_rows or intent.needs_sql_filter:
+        bucket_ok = bool(
+            intent.numeric
+            and numeric_constraints_match_chart_buckets
+            and numeric_constraints_match_chart_buckets(ctx.text, intent)
+        )
+        if intent.asks_for_rows or (intent.needs_sql_filter and not bucket_ok):
             logger.info(f"[router] {question!r} -> {intent.to_dict()}; charts cannot apply it, skipping")
             return None
     except Exception as e:

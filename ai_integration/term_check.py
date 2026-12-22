@@ -59,13 +59,17 @@ _TEXT_TYPES = ("CHAR", "TEXT", "STRING", "VARCHAR")
 _CACHE_SECONDS = 600.0
 
 # Structural / grammar words that may follow a preposition ("in detail", "in general",
-# "in total", "from state") without naming an out-of-region place.
+# "in total", "from state", "near equal", "around half") without naming an out-of-region place.
 _GRAMMAR_QUALIFIERS = frozenset({
     "detail", "details", "brief", "summary", "general", "overall", "state", "system",
     "dashboard", "database", "bifurcation", "bifurcate", "breakdown", "breakup", "split",
     "ratio", "proportion", "percentage", "category", "categories", "level", "levels",
     "type", "types", "group", "groups", "order", "ascending", "descending", "whole",
     "total", "count", "full", "simple", "short", "table", "chart", "format",
+    "equal", "equally", "same", "similar", "identical", "balanced", "even", "evenly",
+    "zero", "half", "double", "twice", "triple", "average", "mean", "median",
+    "maximum", "max", "minimum", "min", "highest", "lowest", "exact", "exactly",
+    "approximate", "approximately", "roughly", "about", "close", "parity", "tie", "tied",
 })
 
 _vocab_cache: Tuple[float, Set[str]] = (-1.0, set())

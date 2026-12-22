@@ -78,6 +78,58 @@ class IntentAnalysis(unittest.TestCase):
         self.assertFalse(analyze_intent("how many teachers have phd degree").text_searches)
         self.assertFalse(analyze_intent("how many teachers with experience in primary schools").text_searches)
 
+    def test_group_condition_intent_and_sql_verification(self):
+        i_eq = analyze_intent("how many schools are there in which male to female employee ratio are equal")
+        self.assertEqual(i_eq.group_condition, "equal")
+        self.assertEqual(i_eq.kind, "count")
+        self.assertTrue(i_eq.needs_sql_filter)
+
+        i_approx = analyze_intent("how many schools are there in which male to female employee ratio are near equal")
+        self.assertEqual(i_approx.group_condition, "approx_equal")
+        self.assertEqual(i_approx.kind, "count")
+        self.assertTrue(i_approx.needs_sql_filter)
+        self.assertIsNone(verify_sql_matches_intent(
+            i_approx,
+            "SELECT COUNT(*) FROM (SELECT associated_school FROM employees GROUP BY associated_school "
+            "HAVING COUNT(*) FILTER (WHERE gender = 'MALE') > 0 AND COUNT(*) FILTER (WHERE gender = 'FEMALE') > 0 "
+            "AND ABS(COUNT(*) FILTER (WHERE gender = 'MALE') - COUNT(*) FILTER (WHERE gender = 'FEMALE')) <= 1) sub",
+        ))
+        self.assertIsNone(verify_sql_matches_intent(
+            i_approx,
+            "SELECT COUNT(*) FROM (SELECT associated_school FROM employees GROUP BY associated_school "
+            "HAVING (COUNT(*) FILTER (WHERE gender = 'MALE')::float / NULLIF(COUNT(*) FILTER (WHERE gender = 'FEMALE'), 0)) BETWEEN 0.9 AND 1.1) sub",
+        ))
+        self.assertIsNotNone(verify_sql_matches_intent(i_approx, "SELECT gender, COUNT(*) FROM employees GROUP BY gender"))
+        self.assertIsNotNone(verify_sql_matches_intent(i_eq, "SELECT COUNT(*) FROM employees"))
+        self.assertIsNotNone(verify_sql_matches_intent(i_eq, "SELECT gender, COUNT(*) FROM employees GROUP BY gender"))
+        self.assertIsNone(verify_sql_matches_intent(
+            i_eq,
+            "SELECT COUNT(*) FROM (SELECT associated_school FROM employees GROUP BY associated_school "
+            "HAVING COUNT(*) FILTER (WHERE gender = 'MALE') = COUNT(*) FILTER (WHERE gender = 'FEMALE') "
+            "AND COUNT(*) FILTER (WHERE gender = 'MALE') > 0) sub",
+        ))
+
+        i_cmp = analyze_intent("how many schools have more female employees than male employees")
+        self.assertEqual(i_cmp.group_condition, "comparative")
+        self.assertEqual(i_cmp.kind, "count")
+        self.assertIsNotNone(verify_sql_matches_intent(i_cmp, "SELECT gender, COUNT(*) FROM employees GROUP BY gender"))
+        self.assertIsNone(verify_sql_matches_intent(
+            i_cmp,
+            "SELECT COUNT(*) FROM (SELECT associated_school FROM employees GROUP BY associated_school "
+            "HAVING COUNT(*) FILTER (WHERE gender = 'FEMALE') > COUNT(*) FILTER (WHERE gender = 'MALE')) sub",
+        ))
+
+        # Must NOT falsely trigger on ordinary overall ratio, comparisons, numeric limits, or text searches
+        for q_plain in (
+            "male to female ratio of employees",
+            "compare primary vs secondary schools",
+            "gender wise bifurcation of employees",
+            "how many employees have more than 10 years of experience",
+            "how many schools are there which have test word in their name",
+            "how many male regular teachers are there",
+        ):
+            self.assertEqual(analyze_intent(q_plain).group_condition, "", q_plain)
+
 
 class PipelineNeverGuesses(unittest.TestCase):
     def tearDown(self):

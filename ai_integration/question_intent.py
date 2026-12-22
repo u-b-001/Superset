@@ -192,6 +192,48 @@ class TextSearchConstraint:
         }
 
 
+_GROUP_EQUAL_RE = re.compile(
+    r"\b(?:equal(?!\s+to\s+\d)|equally|same\s+(?:number|count|amount|ratio|proportion|share)|1\s*:\s*1|balanced|even(?:ly)?\s+split|tied?)\b",
+    re.IGNORECASE,
+)
+_GROUP_COMPARATIVE_RE = re.compile(
+    r"\b(?:more|less|fewer|greater|higher|lower|larger|smaller)\s+(?!than\s+\d)(?:[a-z]+\s+){1,5}?than\s+(?!\d)[a-z]+"
+    r"|\b(?:exceed(?:s|ed|ing)?|outnumber(?:s|ed|ing)?|twice|double|triple|at\s+(?:least|most)\s+as\s+many)\b",
+    re.IGNORECASE,
+)
+_GROUP_NESTED_RE = re.compile(
+    r"\b(?:how\s+many|number\s+of|count\s+of|total)\b.{1,65}\b(?:in\s+which|for\s+which|such\s+that)\b",
+    re.IGNORECASE,
+)
+_PER_GROUP_RATIO_RE = re.compile(
+    r"\b(?:for\s+each|per|each)\s+[a-z]+\b.{0,35}\b(?:ratio|proportion|percentage|percent|share|balance)\b"
+    r"|\b(?:ratio|proportion|percentage|percent|share)\b.{0,30}\b(?:for\s+each|per)\s+[a-z]+\b",
+    re.IGNORECASE,
+)
+
+
+_GROUP_APPROX_EQUAL_RE = re.compile(
+    r"\b(?:near(?:ly)?|almost|approx(?:imately)?|roughly|about|close\s+to)\s+"
+    r"(?:equal|equally|the\s+same|same|balanced|1\s*:\s*1)\b",
+    re.IGNORECASE,
+)
+
+
+def _detect_group_condition(low: str) -> str:
+    """Detect domain-agnostic per-group / nested relational conditions that charts cannot compute."""
+    if _GROUP_APPROX_EQUAL_RE.search(low):
+        return "approx_equal"
+    if _GROUP_EQUAL_RE.search(low):
+        return "equal"
+    if _GROUP_COMPARATIVE_RE.search(low):
+        return "comparative"
+    if _PER_GROUP_RATIO_RE.search(low):
+        return "per_group_ratio"
+    if _GROUP_NESTED_RE.search(low):
+        return "nested_clause"
+    return ""
+
+
 @dataclass
 class QuestionIntent:
     text: str
@@ -200,12 +242,13 @@ class QuestionIntent:
     numeric: List[NumericConstraint] = field(default_factory=list)
     negations: List[str] = field(default_factory=list)
     text_searches: List[TextSearchConstraint] = field(default_factory=list)
+    group_condition: str = ""
     kinds_seen: List[str] = field(default_factory=list)
 
     @property
     def needs_sql_filter(self) -> bool:
-        """True when a filter exists that no chart can apply (numeric limit, negation, or text search)."""
-        return bool(self.numeric or self.negations or self.text_searches)
+        """True when a filter exists that no chart can apply (numeric limit, negation, text search, or group condition)."""
+        return bool(self.numeric or self.negations or self.text_searches or self.group_condition)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -214,6 +257,7 @@ class QuestionIntent:
             "numeric": [c.describe() for c in self.numeric],
             "negations": list(self.negations),
             "text_searches": [t.to_dict() for t in self.text_searches],
+            "group_condition": self.group_condition,
         }
 
 
@@ -374,6 +418,9 @@ def analyze_intent(question: str) -> QuestionIntent:
     for m in _NEGATION_RE.finditer(text):
         intent.negations.append(re.sub(r"\s+", " ", m.group(0).lower()))
 
+    # per-group / nested relational conditions ("how many X in which A and B are equal / A > B")
+    intent.group_condition = "" if intent.text_searches else _detect_group_condition(low)
+
     # kind
     kinds: List[str] = []
     if _COMPARE_RE.search(low):
@@ -411,6 +458,9 @@ def analyze_intent(question: str) -> QuestionIntent:
 
     if rows:
         intent.kind = "list"
+    elif intent.group_condition and _COUNT_RE.search(low):
+        # "how many <groups> in which A to B ratio are equal" counts groups, not an overall ratio.
+        intent.kind = "count"
     elif kinds:
         # "how many ... by gender" is a breakdown; plain count only when nothing else is asked
         intent.kind = next((k for k in kinds if k != "count"), "count")
@@ -562,6 +612,29 @@ def verify_sql_matches_intent(intent: QuestionIntent, sql: str) -> Optional[str]
                 ok = any(needle in lit for lit in like_lits)
             if not ok:
                 return f"the query does not search for '{ts.pattern}' using {ts.sql_like()}"
+    if intent.group_condition:
+        has_group = bool(re.search(r"\bGROUP\s+BY\b", s, re.IGNORECASE))
+        if not has_group:
+            return "the question asks about a per-group condition, but the query does not group by that entity (GROUP BY)"
+        if intent.group_condition == "equal":
+            has_having_or_cmp = bool(
+                re.search(r"\bHAVING\b", s, re.IGNORECASE)
+                or re.search(r"\bWHERE\b[\s\S]*\b(?:COUNT|SUM)\b[\s\S]*=", s, re.IGNORECASE)
+                or re.search(r"\bSELECT\s+COUNT\s*\(\s*\*\s*\)\s+FROM\s*\([\s\S]*\bGROUP\s+BY\b[\s\S]*=", s, re.IGNORECASE)
+            )
+            if not has_having_or_cmp or "=" not in s:
+                return "the query does not filter groups for equality (missing GROUP BY ... HAVING ... = ...)"
+        elif intent.group_condition == "approx_equal":
+            has_cmp = bool(
+                re.search(r"\bHAVING\b", s, re.IGNORECASE)
+                or re.search(r"\b(?:ABS|BETWEEN)\b", s, re.IGNORECASE)
+            )
+            if not has_cmp or not re.search(r"[=<>]|\bBETWEEN\b", s, re.IGNORECASE):
+                return "the query does not filter groups for near-equality (missing GROUP BY ... HAVING ...)"
+        elif intent.group_condition == "comparative":
+            has_having = bool(re.search(r"\bHAVING\b", s, re.IGNORECASE))
+            if not has_having and not re.search(r"\b(?:COUNT|SUM)\b[\s\S]*[<>]", s, re.IGNORECASE):
+                return "the query does not compare subgroup counts per group (missing HAVING with > or <)"
     return None
 
 

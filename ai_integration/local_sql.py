@@ -286,6 +286,36 @@ def build_prompt(question: str, history: List[Dict[str, Any]], schema_ctx: Dict[
         hints.append("Apply these limits exactly (same numbers and direction): " + "; ".join(it["numeric"]))
     if it.get("negations"):
         hints.append("The question negates a condition: use NOT / <> / NOT IN.")
+    gc = it.get("group_condition") or ""
+    if gc == "approx_equal":
+        hints.append(
+            "This asks about GROUPS where two subgroup counts/ratios are nearly equal (NOT the overall total or overall ratio). "
+            "Use a subquery or CTE: GROUP BY the group column (excluding NULL/blank), require both counts > 0, and use "
+            "HAVING ABS(COUNT(*) FILTER (WHERE <cond A>) - COUNT(*) FILTER (WHERE <cond B>)) <= 1 "
+            "or a ratio condition BETWEEN 0.9 AND 1.1. "
+            "If the question asks 'how many', wrap that subquery in SELECT COUNT(*) FROM (...)."
+        )
+    elif gc == "equal":
+        hints.append(
+            "This asks about GROUPS where two subgroup counts/ratios are equal (NOT the overall total or overall ratio). "
+            "Use a subquery or CTE: GROUP BY the group column (excluding NULL/blank), use "
+            "HAVING COUNT(*) FILTER (WHERE <cond A>) = COUNT(*) FILTER (WHERE <cond B>) "
+            "AND COUNT(*) FILTER (WHERE <cond A>) > 0 (so 0=0 groups are excluded). "
+            "If the question asks 'how many', wrap that subquery in SELECT COUNT(*) FROM (...)."
+        )
+    elif gc == "comparative":
+        hints.append(
+            "This asks about GROUPS comparing two subgroup counts within each group (NOT the overall total or overall ratio). "
+            "Use a subquery or CTE: GROUP BY the group column (excluding NULL/blank) with "
+            "HAVING COUNT(*) FILTER (WHERE <cond A>) > (or <) COUNT(*) FILTER (WHERE <cond B>). "
+            "If the question asks 'how many', wrap that subquery in SELECT COUNT(*) FROM (...)."
+        )
+    elif gc in ("nested_clause", "per_group_ratio"):
+        hints.append(
+            "This evaluates a condition or ratio PER GROUP (NOT across the whole table). "
+            "Use GROUP BY on the group column with HAVING / per-group FILTER aggregates in a subquery or CTE; "
+            "if the question asks 'how many <groups>', wrap it in SELECT COUNT(*) FROM (...)."
+        )
     if it.get("text_searches"):
         hints.append(
             "Apply these text searches case-insensitively on the matching text column "

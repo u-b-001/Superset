@@ -2261,7 +2261,7 @@
 
   let activeInProgressLogId = null;
   let activeQueryTimer = null;
-  const QUERY_TIMEOUT_MS = 120000; // give up waiting after 2 minutes
+  const QUERY_TIMEOUT_MS = 180000; // give up waiting after 3 minutes (matches LOCAL_SQL_TIMEOUT)
 
   // Ends the current question with a message instead of leaving it stuck.
   function failActiveQuery(message) {

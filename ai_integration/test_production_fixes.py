@@ -660,6 +660,114 @@ class ProductionFixesTestSuite(unittest.TestCase):
             schema_grounding._index.built_for = -1.0
             fa._index.built_for = -1.0
 
+    def test_17_ollama_error_buckets_and_n8n_dedup(self):
+        from ai_integration import chart_engine, dynamic_router, local_sql, query_pipeline, question_intent, schema_grounding, service_manager
+        from ai_integration.dynamic_catalog import dynamic_catalog
+        from ai_integration.guardrails import GuardrailResult
+
+        dynamic_catalog.refresh()
+
+        def _fake_cat(ds, max_distinct=50):
+            tbl = (ds.get("table_name") or "").lower()
+            if tbl == "employees":
+                return {
+                    "gender": ["FEMALE", "MALE", "TRANSGENDER"],
+                    "experience_bucket": ["A. 0-5 Years", "B. 6-10 Years", "C. 11-20 Years", "D. 20+ Years"],
+                    "employee_type": ["TEACHING STAFF", "NON-TEACHING STAFF"],
+                }
+            return {}
+
+        # 1. Exact live chart bucket stays on charts (Slice 21), non-bucket range still goes to SQL
+        with patch.object(dynamic_catalog, "categorical_values", side_effect=_fake_cat), \
+             patch.object(chart_engine, "execute_dynamic_query", return_value=[("C. 11-20 Years", "MALE", 579), ("C. 11-20 Years", "FEMALE", 624), ("C. 11-20 Years", "TRANSGENDER", 2)]):
+            schema_grounding._index.built_for = -1.0
+            q_bucket = "how many employees have experience between 11 to 20 years and are non teaching"
+            it_bucket = question_intent.analyze_intent(q_bucket)
+            self.assertTrue(schema_grounding.numeric_constraints_match_chart_buckets(q_bucket, it_bucket))
+            res_bucket = dynamic_router.resolve_query(q_bucket)
+            self.assertIsNotNone(res_bucket)
+            self.assertEqual(res_bucket["slice_id"], 21)
+            self.assertEqual(res_bucket["numeric_value"], 1205)
+
+            q_non_bucket = "how many employees have experience between 12 and 17 years"
+            it_non_bucket = question_intent.analyze_intent(q_non_bucket)
+            self.assertFalse(schema_grounding.numeric_constraints_match_chart_buckets(q_non_bucket, it_non_bucket))
+            self.assertIsNone(dynamic_router.resolve_query(q_non_bucket))
+
+            q_gt10 = "how many employees have more than 10 years of experience"
+            self.assertFalse(schema_grounding.numeric_constraints_match_chart_buckets(q_gt10, question_intent.analyze_intent(q_gt10)))
+
+            # 2. When n8n returns empty AND local Ollama fails with LocalSQLUnavailable, answer blames Ollama (11434), not n8n (5678)
+            safe = GuardrailResult(True, "test", "safe", None, "stub", "model")
+            with patch.object(query_pipeline, "SQL_BACKEND", "n8n"), \
+                 patch.object(query_pipeline.guardrail, "evaluate", return_value=safe), \
+                 patch.object(query_pipeline, "resolve_query", return_value=None), \
+                 patch.object(local_sql, "answer_via_n8n", return_value=(-1, "empty response from n8n")), \
+                 patch.object(local_sql, "answer_with_local_sql", side_effect=local_sql.LocalSQLUnavailable("WinError 10061")):
+                res_err = query_pipeline.run_query_pipeline(q_non_bucket, n8n_max_attempts=1)
+            ans = res_err["payload"]["answer"]
+            self.assertIn("Ollama", ans)
+            self.assertIn("11434", ans)
+            self.assertNotIn("Please ensure n8n is running on port 5678", ans)
+        schema_grounding._index.built_for = -1.0
+
+        # 3. start_n8n_process(force_restart=False) must NOT spawn duplicate n8n when port 5678 is already bound
+        with patch.object(service_manager, "is_n8n_http_ready", return_value=False), \
+             patch.object(service_manager, "is_port_open", return_value=True), \
+             patch.object(service_manager.subprocess, "Popen") as popen_mock:
+            self.assertIsNone(service_manager.start_n8n_process(force_restart=False))
+            popen_mock.assert_not_called()
+
+        # 4. start_n8n_process(force_restart=True) must NOT spawn if port refuses to free after kill
+        with patch.object(service_manager, "kill_process_on_port", return_value=True), \
+             patch.object(service_manager, "_wait_for_port_free", return_value=False), \
+             patch.object(service_manager.subprocess, "Popen") as popen_mock:
+            self.assertIsNone(service_manager.start_n8n_process(force_restart=True))
+            popen_mock.assert_not_called()
+
+    def test_18_nested_group_ratio_skips_charts(self):
+        from ai_integration import chart_engine, dynamic_router, schema_grounding
+        from ai_integration.agents import filter_agent as fa
+        from ai_integration.dynamic_catalog import dynamic_catalog
+
+        dynamic_catalog.refresh()
+
+        def _fake_cat(ds, max_distinct=50):
+            tbl = (ds.get("table_name") or "").lower()
+            if tbl == "employees":
+                return {"gender": ["FEMALE", "MALE", "TRANSGENDER"], "employee_type": ["TEACHING STAFF", "NON-TEACHING STAFF"]}
+            return {}
+
+        def _fake_run(ds, sql, ttl=60.0, raise_on_error=False):
+            if "distinct cast(" in sql.lower():
+                return [("FEMALE",), ("MALE",), ("TRANSGENDER",)] if "gender" in sql.lower() else []
+            return [("FEMALE", 16316), ("MALE", 5570)]
+
+        schema_grounding._index.built_for = -1.0
+        fa._index.built_for = -1.0
+        try:
+            with patch.object(dynamic_catalog, "categorical_values", side_effect=_fake_cat), \
+                 patch.object(dynamic_catalog, "run_sql", side_effect=_fake_run), \
+                 patch.object(chart_engine, "execute_dynamic_query", return_value=[("FEMALE", 16316), ("MALE", 5570)]):
+                schema_grounding._index.built_for = -1.0
+                fa._index.built_for = -1.0
+                # Nested / per-group relational queries MUST NOT return overall Gender Distribution ratio (2.93 : 1)
+                for q_nested in (
+                    "how many schools are there in which male to female employee ratio are equal",
+                    "how many schools have equal number of male and female employees",
+                    "how many schools have more female employees than male employees",
+                ):
+                    self.assertIsNone(dynamic_router.resolve_query(q_nested), f"Charts must decline nested query: {q_nested}")
+
+                # Plain overall ratio continues to work via BreakdownAgent
+                overall = dynamic_router.resolve_query("male to female ratio of employees")
+                self.assertIsNotNone(overall)
+                self.assertEqual(overall["agent"], "breakdown")
+                self.assertIn(":", str(overall["value"]))
+        finally:
+            schema_grounding._index.built_for = -1.0
+            fa._index.built_for = -1.0
+
     def test_14_n8n_out_of_scope_handling(self):
         from ai_integration import query_pipeline
         from ai_integration.guardrails import GuardrailResult
