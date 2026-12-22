@@ -353,6 +353,49 @@ def warm_up(schema_ctx: Dict[str, Any], region: str) -> float:
 
 # ── Model call and parsing ───────────────────────────────────────────────────
 
+def _model_installed(target: str, installed: List[str]) -> bool:
+    """Return True if target matches an installed Ollama model tag (exact, or implicit ':latest')."""
+    want = (target or "").strip().lower()
+    if not want:
+        return False
+    candidates = {want}
+    if ":" not in want:
+        candidates.add(f"{want}:latest")
+    elif want.endswith(":latest"):
+        candidates.add(want[:-len(":latest")])
+    return any(str(name or "").strip().lower() in candidates for name in installed)
+
+
+def check_ollama_ready(timeout: float = 2.5) -> Tuple[bool, str]:
+    """Lightweight pre-flight check against Ollama /api/tags.
+
+    Returns (True, "") when Ollama is reachable and MODEL is installed;
+    otherwise (False, user-facing diagnostic message naming OLLAMA_URL / MODEL).
+    """
+    url = f"{OLLAMA_URL.rstrip('/')}/api/tags"
+    try:
+        r = requests.get(url, timeout=timeout)
+        r.raise_for_status()
+        payload = r.json() if r.content else {}
+    except (requests.exceptions.RequestException, ValueError) as e:
+        return (
+            False,
+            f"Local SQL model (Ollama) is not reachable at {OLLAMA_URL}. "
+            f"Please start Ollama ('ollama serve') and ensure model '{MODEL}' is installed. "
+            f"(Details: {e.__class__.__name__}: {str(e)[:160]})",
+        )
+    models = payload.get("models") if isinstance(payload, dict) else None
+    if isinstance(models, list):
+        names = [str(m.get("name") or m.get("model") or "") for m in models if isinstance(m, dict)]
+        if not _model_installed(MODEL, names):
+            return (
+                False,
+                f"Local SQL model '{MODEL}' is not installed in Ollama at {OLLAMA_URL}. "
+                f"Please run 'ollama pull {MODEL}' and try again.",
+            )
+    return (True, "")
+
+
 def _call_model(prompt: str, num_predict: int = 300) -> str:
     try:
         r = requests.post(

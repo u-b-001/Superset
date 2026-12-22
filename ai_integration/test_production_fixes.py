@@ -769,12 +769,13 @@ class ProductionFixesTestSuite(unittest.TestCase):
             fa._index.built_for = -1.0
 
     def test_14_n8n_out_of_scope_handling(self):
-        from ai_integration import query_pipeline
+        from ai_integration import local_sql, query_pipeline
         from ai_integration.guardrails import GuardrailResult
 
         safe = GuardrailResult(True, "test", "safe", None, "stub", "model")
         with patch.object(query_pipeline.guardrail, "evaluate", return_value=safe), \
-             patch.object(query_pipeline, "resolve_query", return_value=None):
+             patch.object(query_pipeline, "resolve_query", return_value=None), \
+             patch.object(local_sql, "check_ollama_ready", return_value=(True, "")):
             with patch.object(
                 query_pipeline,
                 "call_n8n_with_retry",
@@ -794,6 +795,86 @@ class ProductionFixesTestSuite(unittest.TestCase):
                 self.assertTrue(res2["payload"]["out_of_scope"])
                 self.assertFalse(res2["should_broadcast"])
                 self.assertIn("child", res2["payload"]["answer"].lower())
+
+    def test_19_ollama_preflight_and_n8n_only_midcall_attribution(self):
+        from ai_integration import local_sql, query_pipeline, question_intent
+
+        fake_ctx = {
+            "blocked_columns": [],
+            "datasets": [{
+                "table_name": "schools",
+                "schema": "goa",
+                "db": "org_db",
+                "from_clause": "goa.schools",
+                "columns": [{"name": "school_type"}],
+                "categorical_values": {"school_type": ["Govt School", "Aided School"]},
+                "chart_filters": [],
+            }],
+        }
+        intent_obj = question_intent.analyze_intent("how many aided schools?")
+        down_msg = "Local SQL model (Ollama) is not reachable at http://127.0.0.1:11434."
+
+        # 1. Fails fast before calling n8n or direct local when Ollama is down (n8n and local modes)
+        for backend in ("n8n", "local"):
+            with patch.object(query_pipeline, "SQL_BACKEND", backend), \
+                 patch.object(query_pipeline, "_build_n8n_schema_payload", return_value=fake_ctx), \
+                 patch.object(local_sql, "check_ollama_ready", return_value=(False, down_msg)), \
+                 patch.object(local_sql, "answer_via_n8n") as mock_n8n, \
+                 patch.object(local_sql, "answer_with_local_sql") as mock_local:
+                status, msg = query_pipeline.call_sql_backend(
+                    "how many aided schools?", [], {}, intent_obj.to_dict(), intent_obj, None, None, 1
+                )
+            self.assertEqual(status, -2, backend)
+            self.assertIn("Ollama", msg)
+            mock_n8n.assert_not_called()
+            mock_local.assert_not_called()
+
+        # 2. In n8n_only mode, if Ollama dies mid-call and n8n returns empty, report Ollama (-2), not n8n (-1)
+        with patch.object(query_pipeline, "SQL_BACKEND", "n8n_only"), \
+             patch.object(query_pipeline, "_build_n8n_schema_payload", return_value=fake_ctx), \
+             patch.object(local_sql, "check_ollama_ready", side_effect=[(True, ""), (False, down_msg)]) as mock_chk, \
+             patch.object(local_sql, "answer_via_n8n", return_value=(-1, "empty response from n8n")):
+            status, msg = query_pipeline.call_sql_backend(
+                "how many aided schools?", [], {}, intent_obj.to_dict(), intent_obj, None, None, 1
+            )
+        self.assertEqual(status, -2)
+        self.assertIn("Ollama", msg)
+        self.assertIn("empty response from n8n", msg)
+        self.assertEqual(mock_chk.call_count, 2)
+
+        # 3. In n8n_only mode, if Ollama stays healthy and n8n returns empty, blame n8n (-1)
+        with patch.object(query_pipeline, "SQL_BACKEND", "n8n_only"), \
+             patch.object(query_pipeline, "_build_n8n_schema_payload", return_value=fake_ctx), \
+             patch.object(local_sql, "check_ollama_ready", return_value=(True, "")), \
+             patch.object(local_sql, "answer_via_n8n", return_value=(-1, "empty response from n8n")):
+            status, msg = query_pipeline.call_sql_backend(
+                "how many aided schools?", [], {}, intent_obj.to_dict(), intent_obj, None, None, 1
+            )
+        self.assertEqual((status, msg), (-1, "empty response from n8n"))
+
+        # 4. In n8n_only mode, OUT_OF_SCOPE error skips redundant post-call Ollama check
+        with patch.object(query_pipeline, "SQL_BACKEND", "n8n_only"), \
+             patch.object(query_pipeline, "_build_n8n_schema_payload", return_value=fake_ctx), \
+             patch.object(local_sql, "check_ollama_ready", return_value=(True, "")) as mock_chk, \
+             patch.object(local_sql, "answer_via_n8n", return_value=(500, '{"message":"OUT_OF_SCOPE: salary"}')):
+            status, _ = query_pipeline.call_sql_backend(
+                "how many aided schools?", [], {}, intent_obj.to_dict(), intent_obj, None, None, 1
+            )
+        self.assertEqual(status, 500)
+        self.assertEqual(mock_chk.call_count, 1)
+
+        # 5. Remote n8n with loopback OLLAMA_URL skips probing the wrong host
+        with patch.object(query_pipeline, "SQL_BACKEND", "n8n_only"), \
+             patch.object(query_pipeline, "get_n8n_webhook_url", return_value="https://n8n.example.com/webhook/ai-chat"), \
+             patch.object(local_sql, "OLLAMA_URL", "http://127.0.0.1:11434"), \
+             patch.object(query_pipeline, "_build_n8n_schema_payload", return_value=fake_ctx), \
+             patch.object(local_sql, "check_ollama_ready") as mock_chk, \
+             patch.object(local_sql, "answer_via_n8n", return_value=(-1, "empty response from n8n")):
+            status, msg = query_pipeline.call_sql_backend(
+                "how many aided schools?", [], {}, intent_obj.to_dict(), intent_obj, None, None, 1
+            )
+        self.assertEqual((status, msg), (-1, "empty response from n8n"))
+        mock_chk.assert_not_called()
 
 
 if __name__ == "__main__":

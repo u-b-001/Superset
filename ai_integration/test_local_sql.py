@@ -145,5 +145,52 @@ class N8nLoop(unittest.TestCase):
         self.assertTrue(json.loads(text)["out_of_scope"])
 
 
+class OllamaHealthCheck(unittest.TestCase):
+    def _mock_resp(self, payload=None, json_error=None):
+        class _Resp:
+            content = b"{}" if payload is not None or json_error is not None else b""
+
+            def raise_for_status(self):
+                return None
+
+            def json(self):
+                if json_error is not None:
+                    raise json_error
+                return payload
+
+        return _Resp()
+
+    def test_ready_when_exact_model_installed(self):
+        with patch.object(ls, "MODEL", "qwen2.5-coder:7b"), \
+             patch.object(ls.requests, "get", return_value=self._mock_resp({"models": [{"name": "qwen2.5-coder:7b"}]})):
+            self.assertEqual(ls.check_ollama_ready(), (True, ""))
+
+    def test_ready_when_untagged_matches_latest(self):
+        with patch.object(ls, "MODEL", "qwen2.5-coder"), \
+             patch.object(ls.requests, "get", return_value=self._mock_resp({"models": [{"name": "qwen2.5-coder:latest"}]})):
+            self.assertEqual(ls.check_ollama_ready(), (True, ""))
+
+    def test_reports_missing_model(self):
+        with patch.object(ls, "MODEL", "qwen2.5-coder:7b"), \
+             patch.object(ls.requests, "get", return_value=self._mock_resp({"models": [{"name": "gemma2:2b"}, {"name": "qwen2.5-coder:14b"}]})):
+            ok, msg = ls.check_ollama_ready()
+        self.assertFalse(ok)
+        self.assertIn("qwen2.5-coder:7b", msg)
+        self.assertIn("ollama pull", msg)
+
+    def test_reports_unreachable_ollama(self):
+        with patch.object(ls.requests, "get", side_effect=ls.requests.exceptions.ConnectionError("Connection refused")):
+            ok, msg = ls.check_ollama_ready()
+        self.assertFalse(ok)
+        self.assertIn("Ollama", msg)
+        self.assertIn(ls.OLLAMA_URL, msg)
+
+    def test_reports_invalid_json(self):
+        with patch.object(ls.requests, "get", return_value=self._mock_resp(json_error=ValueError("bad json"))):
+            ok, msg = ls.check_ollama_ready()
+        self.assertFalse(ok)
+        self.assertIn("Ollama", msg)
+
+
 if __name__ == "__main__":
     unittest.main()

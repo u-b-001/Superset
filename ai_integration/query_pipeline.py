@@ -19,6 +19,7 @@ import re
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 try:
@@ -516,6 +517,17 @@ def call_n8n_with_retry(
     return (-1, last_error)
 
 
+def _is_loopback_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").strip().lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _should_probe_ollama() -> bool:
+    if SQL_BACKEND == "local":
+        return True
+    return (not _is_loopback_url(local_sql.OLLAMA_URL)) or _is_loopback_url(get_n8n_webhook_url())
+
+
 def call_sql_backend(
     question: str,
     history: List[Dict[str, Any]],
@@ -536,6 +548,16 @@ def call_sql_backend(
     if not schema_ctx.get("datasets") or not any((ds.get("categorical_values") or {}) for ds in schema_ctx["datasets"]):
         # Without the catalog there are no real column values to check a generated query against.
         return (-1, "The data catalog could not be loaded, so a SQL query cannot be verified.")
+
+    # Pre-flight check Ollama before invoking n8n: the n8n workflow's Ollama node has no error
+    # branch, so if Ollama is down or missing the model, n8n returns an empty response instead.
+    probe_ollama = _should_probe_ollama()
+    if probe_ollama:
+        ollama_ok, ollama_err = local_sql.check_ollama_ready()
+        if not ollama_ok:
+            logger.warning(f"Ollama pre-flight check failed before SQL generation: {ollama_err}")
+            return (-2, ollama_err)
+
     blocked: List[str] = [str(c) for c in schema_ctx.get("blocked_columns") or []]
     table_dbs: Dict[str, str] = {
         str(ds.get("table_name") or "").strip().lower(): str(ds.get("db") or "")
@@ -590,7 +612,14 @@ def call_sql_backend(
         return (status, text) if status == 200 else _unreachable_result(status, text)
 
     status, text = via_n8n()
-    if status == 200 or SQL_BACKEND == "n8n_only":
+    if status == 200:
+        return status, text
+    if SQL_BACKEND == "n8n_only":
+        if probe_ollama and "OUT_OF_SCOPE:" not in str(text or ""):
+            ollama_ok, ollama_err = local_sql.check_ollama_ready()
+            if not ollama_ok:
+                logger.warning(f"Ollama became unavailable during n8n request: {ollama_err}")
+                return (-2, f"{ollama_err} (n8n replied: '{str(text)[:120]}')")
         return status, text
     logger.warning(f"n8n SQL path unavailable (status {status}: {str(text)[:120]}); using the direct local model")
     got = direct_local()
